@@ -10,6 +10,7 @@ from psycopg2 import sql
 from services.config import get_db_connection
 
 from .common import PATTERN_TABLE, TenantRoute
+from .live_rows import live_partition_source
 from .cost_model import DEFAULT_COST_MODEL, required_base_ef_star
 from .storage import get_current_plan_summary, load_tenant_routes
 
@@ -272,6 +273,10 @@ def _should_force_linear_route(route: TenantRoute) -> bool:
 
 
 def _allowed_patterns_csv(route: TenantRoute) -> str:
+    from . import permission_updates
+    if permission_updates.uses_inherited_source(route.table_name):
+        base,origins,_,_=permission_updates.selector(route.pattern_ids)
+        return ",".join(str(i) for i in sorted(set(base)|set(origins)))
     if _is_pure_route(route):
         return ""
     return ",".join(str(int(pattern_id)) for pattern_id in route.pattern_ids)
@@ -284,6 +289,10 @@ def _build_authorized_query(
     limit: int,
     use_sql_filter: bool = True,
 ):
+    source = live_partition_source(route.table_name, route.partition_id, route.pattern_ids)
+    from . import permission_updates
+    if permission_updates.uses_inherited_source(route.table_name):
+        use_sql_filter=False
     if use_sql_filter:
         return (
             sql.SQL(
@@ -295,7 +304,7 @@ def _build_authorized_query(
                 ORDER BY p.vector <-> %s::vector
                 LIMIT %s;
                 """
-            ).format(sql.Identifier(route.table_name)),
+            ).format(source),
             [query_vector, list(int(pattern_id) for pattern_id in route.pattern_ids), query_vector, int(limit)],
         )
 
@@ -308,7 +317,7 @@ def _build_authorized_query(
             ORDER BY p.vector <-> %s::vector
             LIMIT %s;
             """
-        ).format(sql.Identifier(route.table_name)),
+        ).format(source),
         [query_vector, query_vector, int(limit)],
     )
 
@@ -644,6 +653,17 @@ def kmeans_partition_search(user_id: int, query_vector, topk: int = 5, statistic
 
 
 def _kmeans_partition_search_impl(user_id: int, query_vector, topk: int, *, collect_sql_time: bool):
+    from . import online
+    conn=get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            with online.snapshot(cur,user_id):
+                return _kmeans_partition_search_snapshot_impl(user_id,query_vector,topk,
+                    collect_sql_time=collect_sql_time,connection=conn)
+    finally:conn.close()
+
+
+def _kmeans_partition_search_snapshot_impl(user_id: int, query_vector, topk: int, *, collect_sql_time: bool,connection=None):
     system_started = time.perf_counter() if not collect_sql_time else None
     system_excluded_time = 0.0
     routes = [route for route in load_tenant_routes(int(user_id)) if route.pattern_ids]
@@ -653,7 +673,7 @@ def _kmeans_partition_search_impl(user_id: int, query_vector, topk: int, *, coll
         return [], float(time.perf_counter() - system_started)
 
     connect_started = time.perf_counter() if system_started is not None else None
-    conn = get_db_connection()
+    conn = connection or get_db_connection()
     if connect_started is not None:
         system_excluded_time += time.perf_counter() - connect_started
     total_query_time = 0.0
@@ -690,7 +710,7 @@ def _kmeans_partition_search_impl(user_id: int, query_vector, topk: int, *, coll
             final_results = _merge_results(all_results, int(topk))
     finally:
         close_started = time.perf_counter() if system_started is not None else None
-        conn.close()
+        if connection is None:conn.close()
         if close_started is not None:
             system_excluded_time += time.perf_counter() - close_started
     if system_started is not None:

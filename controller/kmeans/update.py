@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from itertools import groupby
 from dataclasses import dataclass, field
 import hashlib
 import heapq
@@ -30,16 +32,62 @@ from .common import (
 )
 from .cost_model import estimate_partition_query_cost
 from .storage import (
+    _configure_index_session,
+    _recommended_worker_count,
+    create_index_for_partition,
     create_indexes_for_partitions,
     drop_vector_indexes_below_threshold,
-    drop_stale_materialized_partitions,
     get_current_plan_summary,
     initialize_schema,
     invalidate_cache,
     load_current_partitions,
     materialize_partition,
-    save_plan,
+    save_plan_delta,
 )
+
+
+# Internal ablation switches; benchmarks patch these without changing the API.
+_UPDATE_OPTIMIZATIONS = frozenset({'skip', 'batch', 'server_tombstones', 'parallel_indexes', 'deferred_indexes', 'assignment_cache'})
+
+
+def _build_maintenance_indexes(partitions, *, index_type, vector_index_min_vectors,
+                               parallel, db_connection_factory):
+    """Propagate the caller's connection factory to every index worker."""
+    if 'parallel_indexes' not in _UPDATE_OPTIMIZATIONS or not parallel:
+        return create_indexes_for_partitions(partitions, index_type=index_type,
+            vector_index_min_vectors=vector_index_min_vectors, parallel=parallel,
+            db_connection_factory=db_connection_factory)
+    eligible = [p for p in partitions if p.vector_count >= vector_index_min_vectors]
+    if not eligible:
+        return
+    with ThreadPoolExecutor(max_workers=_recommended_worker_count(len(eligible))) as executor:
+        futures = [executor.submit(create_index_for_partition, str(p.table_name), index_type=index_type,
+                    db_connection_factory=db_connection_factory) for p in eligible]
+        for future in futures:
+            future.result()
+
+
+def _restore_deferred_vector_indexes(definitions, *, db_connection_factory):
+    """Restore the exact index definitions, including custom HNSW options."""
+    if not definitions:
+        return
+    def build(definition):
+        conn = db_connection_factory()
+        try:
+            with conn.cursor() as cur:
+                _configure_index_session(cur, disable_sync_commit=True, hnsw_threads=None)
+                cur.execute(definition)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+    workers = _recommended_worker_count(len(definitions)) if 'parallel_indexes' in _UPDATE_OPTIMIZATIONS else 1
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(build, ddl) for ddl in definitions]
+        for future in futures:
+            future.result()
 
 
 @dataclass(slots=True)
@@ -103,7 +151,45 @@ def _default_db_connection_factory():
 
 
 def _acl_key(tenant_ids: Iterable[int]) -> str:
-    return ",".join(str(int(value)) for value in sorted({int(value) for value in tenant_ids}))
+    signature = _legacy_acl_key(tenant_ids)
+    return 'sha256:' + hashlib.sha256(signature.encode('utf-8')).hexdigest()
+
+
+def _legacy_acl_key(tenant_ids: Iterable[int]) -> str:
+    return ','.join(str(int(value)) for value in sorted({int(value) for value in tenant_ids}))
+
+
+def _fetch_acl_roles(cur, signatures) -> dict[str, int]:
+    """Bound index keys, verify full ACLs, and lazily migrate legacy keys.
+
+    Caller owns the transaction. Migration changes no role or membership IDs.
+    The planner's existing serialized-update assumption still applies.
+    """
+    signatures = {tuple(sorted(set(map(int, s)))) for s in signatures}
+    expected = {_acl_key(s): s for s in signatures}
+    if len(expected) != len(signatures):
+        raise RuntimeError('ACL signature hash collision')
+    keys = list(expected) + [_legacy_acl_key(s) for s in signatures]
+    cur.execute(sql.SQL('SELECT acl_key,tenant_ids,role_id FROM {} WHERE acl_key=ANY(%s)').format(
+        sql.Identifier(UPDATE_ACL_ROLE_TABLE)), [keys])
+    rows = cur.fetchall()
+    canonical_rows = {}
+    for stored_key, tenant_ids, role_id in rows:
+        tenants = tuple(sorted(set(map(int, tenant_ids))))
+        key = _acl_key(tenants)
+        if expected.get(key) != tenants or stored_key not in {key, _legacy_acl_key(tenants)}:
+            raise RuntimeError('ACL cache key does not match its complete user set')
+        if stored_key == key:
+            canonical_rows[key] = int(role_id)
+    result = dict(canonical_rows)
+    for stored_key, tenant_ids, role_id in rows:
+        key = _acl_key(tenant_ids)
+        if key in result:
+            continue
+        cur.execute(sql.SQL('UPDATE {} SET acl_key=%s WHERE acl_key=%s').format(
+            sql.Identifier(UPDATE_ACL_ROLE_TABLE)), [key, stored_key])
+        result[key] = int(role_id)
+    return result
 
 
 def _pattern_score(vector_count: int, acl_tenant_count: int) -> float:
@@ -133,7 +219,7 @@ def _partition_live_vectors(pattern_ids: Iterable[int], patterns_by_id: dict[int
 
 def _tenant_patterns_for_partition(partition: KMeansPartition, patterns_by_id: dict[int, ACLPattern]) -> dict[int, set[int]]:
     explicit = partition.metadata.get("tenant_patterns", {}) or {}
-    if explicit:
+    if "tenant_patterns" in partition.metadata:
         return {
             int(tenant_id): {int(pattern_id) for pattern_id in pattern_values if int(pattern_id) in patterns_by_id}
             for tenant_id, pattern_values in dict(explicit).items()
@@ -389,9 +475,30 @@ def _repair_routes_greedy(
     *,
     affected_tenant_ids: set[int],
     existing_routes: Iterable[TenantRoute] = (),
+    ef_search: int = 40,
 ) -> tuple[list[KMeansPartition], list[TenantRoute], dict[str, int]]:
     requirements = _tenant_requirements(patterns_by_id)
     partitions_by_id = {str(partition.partition_id): partition for partition in partitions}
+    partition_patterns = {pid: frozenset(map(int, p.pattern_ids)) for pid, p in partitions_by_id.items()}
+    pattern_partitions = defaultdict(set)
+    for pid, bits in partition_patterns.items():
+        for pattern_id in bits:
+            pattern_partitions[pattern_id].add(pid)
+    vector_count_cache = {}
+    query_cost_cache = {}
+    def live_vectors(bits):
+        key = frozenset(bits)
+        if key not in vector_count_cache:
+            vector_count_cache[key] = _partition_live_vectors(key, patterns_by_id)
+        return vector_count_cache[key]
+    def query_cost(pid, bits):
+        key = (pid, frozenset(bits))
+        if key not in query_cost_cache:
+            query_cost_cache[key] = estimate_partition_query_cost(
+                partition_vectors=max(1, int(partitions_by_id[pid].vector_count)),
+                accessible_vectors=live_vectors(bits), tenant_weight=1.0,
+                ef_search=int(ef_search), use_adaptive_ef=True)
+        return query_cost_cache[key]
     existing_route_list = list(existing_routes)
     existing_route_map = (
         _routes_from_existing_routes(existing_route_list, partitions, patterns_by_id)
@@ -404,6 +511,70 @@ def _repair_routes_greedy(
     fallback_repaired_count = 0
     affected_preserved_count = 0
     affected_metadata_rerouted_count = 0
+    optimized_count = 0
+    optimization_cache: dict[tuple, dict[str, set[int]]] = {}
+
+    def optimize_cover(tenant_id: int, seed: dict[str, set[int]], old: dict[str, set[int]]) -> dict[str, set[int]]:
+        # A partition may serve any authorized atom physically present in it.
+        # Route ownership in the old plan is not an authorization restriction.
+        required = requirements[tenant_id]
+        key = (tuple(sorted(required)),
+               tuple(sorted((pid, tuple(sorted(bits))) for pid, bits in seed.items())),
+               tuple(sorted((pid, tuple(sorted(bits))) for pid, bits in old.items())))
+        if key in optimization_cache:
+            return optimization_cache[key]
+        candidate_ids = set().union(*(pattern_partitions[b] for b in required))
+        available = {pid: set(partition_patterns[pid] & required)
+                     for pid in sorted(candidate_ids)}
+        costs = {pid: query_cost(pid, bits) for pid, bits in available.items()}
+
+        def cover(ids: set[str]) -> set[int]:
+            return set().union(*(available[pid] for pid in ids)) if ids else set()
+
+        def score(ids: set[str]) -> tuple:
+            return (sum(costs[pid] for pid in sorted(ids)), len(ids), tuple(sorted(ids)))
+
+        def prune(ids: set[str]) -> set[str]:
+            ids = set(ids)
+            for pid in sorted(ids, key=lambda p: (-costs[p], p)):
+                if cover(ids - {pid}) == required:
+                    ids.remove(pid)
+            return ids
+
+        def complete(ids: set[str]) -> set[str]:
+            ids = set(ids) & available.keys()
+            missing = required - cover(ids)
+            while missing:
+                candidates = [pid for pid in available if available[pid] & missing]
+                if not candidates:
+                    raise RuntimeError(f'No physical cover for tenant {tenant_id}')
+                pid = min(candidates, key=lambda p: (
+                    costs[p] / max(1, live_vectors(available[p] & missing)),
+                    costs[p], p))
+                ids.add(pid)
+                missing -= available[pid]
+            return prune(ids)
+
+        best = min((complete(set(seed)), complete(set(old)), complete(set())), key=score)
+        # Single additions followed by redundant-route deletion include replacing
+        # multiple routes with one existing partition. Strict cost descent ends
+        # the search without an operation-count tuning parameter.
+        while True:
+            next_best = best
+            for pid in sorted(available.keys() - best):
+                candidate = prune(best | {pid})
+                if score(candidate) < score(next_best):
+                    next_best = candidate
+            if score(next_best)[0] >= score(best)[0] - 1e-9:
+                break
+            best = next_best
+        result = {pid: available[pid] for pid in sorted(best)}
+        # Preserve a cheaper complete assignment, including partial atom routes.
+        seed_cost = sum(query_cost(pid, bits) for pid, bits in seed.items())
+        if score(best)[0] >= seed_cost - 1e-9:
+            result = seed
+        optimization_cache[key] = result
+        return result
 
     def route_cover(by_partition: dict[str, set[int]]) -> set[int]:
         covered: set[int] = set()
@@ -424,12 +595,12 @@ def _repair_routes_greedy(
             best_route_patterns: set[int] = set()
             best_rank = None
             for partition in partitions:
-                partition_patterns = set(map(int, partition.pattern_ids))
-                covered_now = partition_patterns & uncovered
+                bits = partition_patterns[str(partition.partition_id)]
+                covered_now = bits & uncovered
                 if not covered_now:
                     continue
-                route_patterns = partition_patterns & required
-                accessible_vectors = _partition_live_vectors(route_patterns, patterns_by_id)
+                route_patterns = bits & required
+                accessible_vectors = live_vectors(route_patterns)
                 selectivity = float(accessible_vectors) / float(max(1, int(partition.vector_count)))
                 rank = (
                     int(len(covered_now)),
@@ -484,6 +655,13 @@ def _repair_routes_greedy(
         fallback_repaired_count += 1
         route_map[int(tenant_id)] = greedy_cover(int(tenant_id), existing=existing or metadata_route)
         repaired_count += 1
+
+    routes_before_optimization = sum(len(value) for value in route_map.values())
+    for tenant_id in sorted(affected_tenant_ids & requirements.keys()):
+        before = route_map[tenant_id]
+        after = optimize_cover(tenant_id, before, existing_route_map.get(tenant_id, {}))
+        optimized_count += int(after != before)
+        route_map[tenant_id] = after
 
     by_partition: dict[str, dict[int, set[int]]] = defaultdict(dict)
     for tenant_id, partition_patterns in route_map.items():
@@ -543,6 +721,9 @@ def _repair_routes_greedy(
         "route_repair_affected_preserved_count": int(affected_preserved_count),
         "route_repair_affected_metadata_rerouted_count": int(affected_metadata_rerouted_count),
         "route_repair_route_count": int(len(routes)),
+        "route_optimization_tenant_count": int(optimized_count),
+        "route_optimization_routes_before": int(routes_before_optimization),
+        "route_optimization_routes_after": int(len(routes)),
     }
 
 
@@ -683,6 +864,37 @@ class KMeansUpdateRepository:
             by_doc[int(document_id)].append((int(block_id), block_content, vector))
         return dict(by_doc)
 
+    def ensure_incremental_indexes(self) -> None:
+        # One-time bootstrap; subsequent batches only check the catalog.  The
+        # existing role-first indexes cannot serve a document-scoped ACL lookup.
+        conn = self.db_connection_factory()
+        try:
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                for table, columns, name in (
+                    ("permissionassignment", "document_id, role_id", "idx_squid_update_pa_document_role"),
+                    ("userroles", "role_id, user_id", "idx_squid_update_ur_role_user"),
+                    ("documentblocks", "document_id", "idx_documentblocks_document_id"),
+                ):
+                    cur.execute(sql.SQL("CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON {} ({})").format(
+                        sql.Identifier(name), sql.Identifier(table), sql.SQL(columns)))
+        finally:
+            conn.close()
+
+    def fetch_document_vector_counts(self, document_ids: Iterable[int]) -> dict[int, int]:
+        normalized = sorted({int(value) for value in document_ids})
+        if not normalized:
+            return {}
+        conn = self.db_connection_factory()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT document_id, COUNT(*) FROM documentblocks "
+                    "WHERE document_id = ANY(%s) GROUP BY document_id", [normalized])
+                return {int(doc): int(count) for doc, count in cur.fetchall()}
+        finally:
+            conn.close()
+
     def fetch_all_acl_groups(self) -> dict[tuple[int, ...], tuple[tuple[int, ...], int, int]]:
         conn = self.db_connection_factory()
         try:
@@ -717,17 +929,35 @@ class KMeansUpdateRepository:
                 result[key] = (tuple(int(value) for value in (document_ids or ())), int(document_count), int(vector_count))
         return result
 
-    def record_tombstones_for_documents(self, partition_ids: Iterable[str], document_ids: Iterable[int], *, batch_id: int) -> int:
+    def record_tombstones_for_documents(self, partition_ids: Iterable[str], document_ids: Iterable[int], *, batch_id: int, table_names: dict[str, str] | None = None) -> int:
         normalized_partitions = sorted({str(value) for value in partition_ids})
         normalized_docs = sorted({int(value) for value in document_ids})
         if not normalized_partitions or not normalized_docs:
             return 0
+        if 'server_tombstones' in _UPDATE_OPTIMIZATIONS:
+            conn = self.db_connection_factory()
+            count = 0
+            try:
+                with conn.cursor() as cur:
+                    for partition_id in normalized_partitions:
+                        table_name = (table_names or {}).get(partition_id, get_partition_table_name(partition_id))
+                        cur.execute(sql.SQL("""INSERT INTO {} (partition_id,block_id,document_id,pattern_id,batch_id)
+                            SELECT %s,block_id,document_id,pattern_id,%s FROM {} WHERE document_id=ANY(%s)
+                            ON CONFLICT(partition_id,block_id,document_id) DO UPDATE SET
+                            pattern_id=EXCLUDED.pattern_id,batch_id=EXCLUDED.batch_id,created_at=NOW()""")
+                            .format(sql.Identifier(UPDATE_TOMBSTONE_TABLE),sql.Identifier(table_name)),
+                            [__import__('controller.kmeans.online',fromlist=['tombstone_key']).tombstone_key(table_name,partition_id),int(batch_id),normalized_docs])
+                        count += cur.rowcount
+                conn.commit()
+                return count
+            finally:
+                conn.close()
         rows: list[tuple[str, int, int, int, int]] = []
         conn = self.db_connection_factory()
         try:
             with conn.cursor() as cur:
                 for partition_id in normalized_partitions:
-                    table_name = get_partition_table_name(str(partition_id))
+                    table_name = (table_names or {}).get(str(partition_id), get_partition_table_name(str(partition_id)))
                     cur.execute(
                         sql.SQL(
                             """
@@ -768,6 +998,15 @@ class KMeansUpdateRepository:
                 rows = cur.fetchall()
         finally:
             conn.close()
+        from . import online
+        if online.enabled():
+            c=self.db_connection_factory()
+            try:
+                with c.cursor() as x:
+                    x.execute('SELECT partition_id,table_name FROM kmeans_current_partitions')
+                    keys={online.tombstone_key(t,p):p for p,t in x.fetchall()}
+                return {str(keys[key]):int(n) for key,n in rows if key in keys}
+            finally:c.close()
         return {str(partition_id): int(count) for partition_id, count in rows}
 
     def clear_tombstones(self, partition_ids: Iterable[str]) -> None:
@@ -795,10 +1034,10 @@ class KMeansUpdateRepository:
         conn = self.db_connection_factory()
         try:
             with conn.cursor() as cur:
-                cur.execute(sql.SQL("SELECT role_id FROM {} WHERE acl_key = %s;").format(sql.Identifier(UPDATE_ACL_ROLE_TABLE)), [key])
-                row = cur.fetchone()
-                if row is not None:
-                    return int(row[0])
+                existing = _fetch_acl_roles(cur, [tenants])
+                if key in existing:
+                    conn.commit()
+                    return existing[key]
                 cur.execute("SELECT COALESCE(MAX(role_id), 0) + 1 FROM Roles;")
                 role_id = int(cur.fetchone()[0])
                 digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).hexdigest()
@@ -834,6 +1073,216 @@ class KMeansUpdateRepository:
                         [(int(role_id), int(document_id)) for role_id in roles],
                     )
             conn.commit()
+        finally:
+            conn.close()
+
+    def unchanged_permission_documents(self, items) -> set[int]:
+        """Detect effective-ACL no-ops, including overlapping roles and net-zero batches.
+
+        Like the existing planner, this assumes serialized updates. Documents
+        with vector/replacement operations are deliberately excluded.
+        """
+        by_doc = defaultdict(list)
+        for item in items:
+            by_doc[int(item.document_id)].append(item)
+        eligible = {d: events for d, events in by_doc.items()
+                    if all(e.operation.lower() in {'grant', 'acl_grant', 'revoke', 'acl_revoke'} for e in events)}
+        if not eligible:
+            return set()
+        conn = self.db_connection_factory()
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT document_id, role_id FROM PermissionAssignment WHERE document_id=ANY(%s)', [list(eligible)])
+                before = defaultdict(set)
+                for doc, role in cur.fetchall():
+                    before[int(doc)].add(int(role))
+                roles = set().union(*(before[d] for d in eligible))
+                roles.update(int(r) for events in eligible.values() for e in events for r in e.role_ids)
+                cur.execute('SELECT role_id, user_id FROM UserRoles WHERE role_id=ANY(%s)', [sorted(roles)])
+                users = defaultdict(set)
+                for role, user in cur.fetchall():
+                    users[int(role)].add(int(user))
+            unchanged = set()
+            for doc, events in eligible.items():
+                after = set(before[doc])
+                for e in events:
+                    if not e.role_ids:
+                        raise ValueError('grant/revoke requires at least one role_id')
+                    if e.operation.lower() in {'grant', 'acl_grant'}:
+                        after.update(map(int, e.role_ids))
+                    else:
+                        after.difference_update(map(int, e.role_ids))
+                if set().union(*(users[r] for r in before[doc])) == set().union(*(users[r] for r in after)):
+                    unchanged.add(doc)
+            return unchanged
+        finally:
+            conn.close()
+
+    def apply_permission_batch(self, items) -> None:
+        # Group only adjacent operations of the same type; grant/revoke order matters.
+        conn = self.db_connection_factory()
+        try:
+            with conn.cursor() as cur:
+                for grant, events in groupby(items, key=lambda e: e.operation.lower() in {'grant', 'acl_grant'}):
+                    edges = set()
+                    for e in events:
+                        if not e.role_ids:
+                            raise ValueError('grant/revoke requires at least one role_id')
+                        edges.update((int(r), int(e.document_id)) for r in e.role_ids)
+                    if grant:
+                        statement = """INSERT INTO PermissionAssignment(role_id, document_id)
+                            SELECT v.role_id,v.document_id FROM (VALUES %s) AS v(role_id,document_id)
+                            WHERE NOT EXISTS (SELECT 1 FROM PermissionAssignment p
+                                WHERE p.role_id=v.role_id AND p.document_id=v.document_id)"""
+                    else:
+                        statement = """DELETE FROM PermissionAssignment p USING (VALUES %s) AS v(role_id,document_id)
+                            WHERE p.role_id=v.role_id AND p.document_id=v.document_id"""
+                    execute_values(cur, statement, sorted(edges))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def apply_independent_data_batch(self, items) -> None:
+        """Apply distinct-document events in one transaction; caller checks independence.
+
+        Repeated documents and source-document copies retain the ordered legacy
+        path. No reordering across dependent events is permitted.
+        """
+        deletes, writes, replacements, grants, revokes = [], [], [], [], []
+        for item in items:
+            op = item.operation.lower()
+            if op in {'delete', 'remove'}:
+                deletes.append(item.document_id)
+                continue
+            if op in {'insert', 'upsert', 'vector_update', 'update_vector'} and item.vectors:
+                if item.block_ids and len(item.block_ids) != len(item.vectors):
+                    raise ValueError('block_ids length must match vectors length')
+                writes.append(item)
+            if op in {'grant', 'acl_grant', 'revoke', 'acl_revoke'}:
+                if not item.role_ids:
+                    raise ValueError('grant/revoke requires at least one role_id')
+                target = grants if op in {'grant', 'acl_grant'} else revokes
+                target.extend((r, item.document_id) for r in item.role_ids)
+            elif _item_has_acl_payload(item):
+                replacements.append(item)
+        conn = self.db_connection_factory()
+        try:
+            with conn.cursor() as cur:
+                # Allocate automatic IDs above both current and explicit IDs.
+                next_block = 0
+                if writes:
+                    cur.execute('SELECT COALESCE(MAX(block_id),0) FROM documentblocks')
+                    next_block = max(int(cur.fetchone()[0]),
+                                     max((b for e in writes for b in e.block_ids), default=0)) + 1
+                    execute_values(cur, '''INSERT INTO Documents(document_id,document_name,created_at,updated_at)
+                        VALUES %s ON CONFLICT(document_id) DO UPDATE SET
+                        document_name=EXCLUDED.document_name,updated_at=EXCLUDED.updated_at''',
+                        [(e.document_id, e.document_name or f'Document {e.document_id}') for e in writes],
+                        template='(%s,%s,NOW(),NOW())')
+                removed = deletes + [e.document_id for e in writes]
+                if removed:
+                    cur.execute('DELETE FROM documentblocks WHERE document_id=ANY(%s)', [removed])
+                rows = []
+                for e in writes:
+                    ids = e.block_ids or tuple(range(next_block, next_block + len(e.vectors)))
+                    if not e.block_ids:
+                        next_block += len(e.vectors)
+                    rows.extend((b, e.document_id, b'', b'', v) for b, v in zip(ids, e.vectors))
+                if rows:
+                    execute_values(cur, '''INSERT INTO documentblocks
+                        (block_id,document_id,block_content,hash_value,vector) VALUES %s''', rows)
+
+                # Auxiliary ACL roles are created in the same transaction as the
+                # vector and permission changes. Existing user membership is kept.
+                signatures = sorted({tuple(e.tenant_ids) for e in replacements
+                                     if not e.role_ids and e.tenant_ids})
+                acl_roles = {}
+                if signatures:
+                    acl_roles = _fetch_acl_roles(cur, signatures)
+                    missing = [s for s in signatures if _acl_key(s) not in acl_roles]
+                    if missing:
+                        cur.execute('SELECT COALESCE(MAX(role_id),0) FROM Roles')
+                        next_role = int(cur.fetchone()[0]) + 1
+                        role_rows, member_rows, mapping_rows = [], [], []
+                        for tenants in missing:
+                            key = _acl_key(tenants)
+                            role = next_role
+                            next_role += 1
+                            acl_roles[key] = role
+                            digest = hashlib.blake2b(key.encode('utf-8'), digest_size=8).hexdigest()
+                            role_rows.append((role, f'kmeans_update_acl_{digest}'))
+                            member_rows.extend((u, role) for u in tenants)
+                            mapping_rows.append((key, list(tenants), role))
+                        execute_values(cur, 'INSERT INTO Roles(role_id,role_name) VALUES %s', role_rows)
+                        execute_values(cur, 'INSERT INTO UserRoles(user_id,role_id) VALUES %s', member_rows)
+                        execute_values(cur, sql.SQL('INSERT INTO {} (acl_key,tenant_ids,role_id) VALUES %s').format(
+                            sql.Identifier(UPDATE_ACL_ROLE_TABLE)).as_string(cur), mapping_rows)
+                reset_docs = deletes + [e.document_id for e in replacements]
+                if reset_docs:
+                    cur.execute('DELETE FROM PermissionAssignment WHERE document_id=ANY(%s)', [reset_docs])
+                for e in replacements:
+                    roles = e.role_ids or ((acl_roles[_acl_key(e.tenant_ids)],) if e.tenant_ids else ())
+                    grants.extend((r, e.document_id) for r in roles)
+                if grants:
+                    execute_values(cur, '''INSERT INTO PermissionAssignment(role_id,document_id)
+                        SELECT v.role_id,v.document_id FROM (VALUES %s) v(role_id,document_id)
+                        WHERE NOT EXISTS (SELECT 1 FROM PermissionAssignment p
+                            WHERE p.role_id=v.role_id AND p.document_id=v.document_id)''', sorted(set(grants)))
+                if revokes:
+                    execute_values(cur, '''DELETE FROM PermissionAssignment p USING (VALUES %s) v(role_id,document_id)
+                        WHERE p.role_id=v.role_id AND p.document_id=v.document_id''', sorted(set(revokes)))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def insert_documents_into_partition(self, partition, assignments, *, acl_only_document_ids=(), defer_vector_indexes=False):
+        assignments = sorted(set(assignments))  # (document_id, pattern_id)
+        docs = [d for d, _ in assignments]
+        if not docs:
+            return []
+        conn = self.db_connection_factory()
+        deferred_definitions = []
+        try:
+            with conn.cursor() as cur:
+                from . import online
+                if defer_vector_indexes and not online.enabled():
+                    cur.execute("""SELECT schemaname,indexname,indexdef FROM pg_indexes
+                        WHERE schemaname=current_schema() AND tablename=%s
+                        AND (indexdef LIKE '%%USING hnsw %%' OR indexdef LIKE '%%USING squidhnsw %%')""",
+                        [str(partition.table_name)])
+                    for schema, name, definition in cur.fetchall():
+                        cur.execute(sql.SQL('DROP INDEX {}.{}').format(sql.Identifier(schema), sql.Identifier(name)))
+                        deferred_definitions.append(definition)
+                preserved = [(d, pid) for d, pid in assignments if d in acl_only_document_ids] if 'relabel' in _UPDATE_OPTIMIZATIONS else []
+                replace_docs = sorted(set(docs) - {d for d, _ in preserved})
+                if preserved:
+                    # This is a regular PostgreSQL UPDATE, not a promise of HOT.
+                    # Use only for ACL-only events; vector changes use replacement.
+                    statement = sql.SQL("""UPDATE {} p SET pattern_id=v.pattern_id
+                        FROM (VALUES %s) v(document_id,pattern_id)
+                        WHERE p.document_id=v.document_id AND p.pattern_id<>v.pattern_id""").format(sql.Identifier(partition.table_name))
+                    execute_values(cur, statement.as_string(cur), preserved)
+                if replace_docs:
+                    cur.execute(sql.SQL('DELETE FROM {} WHERE document_id=ANY(%s)').format(sql.Identifier(partition.table_name)), [replace_docs])
+                statement = sql.SQL("""INSERT INTO {} (block_id,document_id,pattern_id,block_content,vector)
+                    SELECT b.block_id,b.document_id,v.pattern_id,b.block_content,b.vector
+                    FROM documentblocks b JOIN (VALUES %s) v(document_id,pattern_id)
+                    ON b.document_id=v.document_id {}
+                    ORDER BY b.document_id,b.block_id""").format(sql.Identifier(partition.table_name),
+                        sql.SQL('WHERE NOT EXISTS (SELECT 1 FROM {} present WHERE present.block_id=b.block_id AND present.document_id=b.document_id)').format(sql.Identifier(partition.table_name)) if preserved else sql.SQL(''))
+                execute_values(cur, statement.as_string(cur), assignments)
+                cur.execute(sql.SQL('DELETE FROM {} WHERE partition_id=%s AND document_id=ANY(%s)').format(sql.Identifier(UPDATE_TOMBSTONE_TABLE)), [online.tombstone_key(partition.table_name,partition.partition_id), docs])
+            conn.commit()
+            return deferred_definitions
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -2749,6 +3198,72 @@ def _refresh_patterns(repository: KMeansUpdateRepository, old_patterns: list[ACL
     return result
 
 
+def _refresh_patterns_incremental(
+    repository: KMeansUpdateRepository,
+    old_patterns: list[ACLPattern],
+    touched_docs: set[int],
+    old_counts: dict[int, int],
+    *,
+    next_pattern_id: int,
+    weight_tenant_count: int,
+) -> list[ACLPattern]:
+    """Move only touched documents between immutable ACL signatures.
+
+    Counts must be captured before modifying DocumentBlocks.  Multiple events
+    for one document are folded into its final state, so its old count is
+    subtracted exactly once.  Unchanged atoms retain their object and metadata.
+    The weight normalization population is fixed for the life of this plan;
+    local planning uses vector counts, not this initial-layout heuristic.
+    """
+    after_counts = repository.fetch_document_vector_counts(touched_docs)
+    after_acls = repository.fetch_document_tenant_ids(touched_docs)
+    old_by_acl = {tuple(p.tenant_ids): p for p in old_patterns}
+    changes: dict[tuple[int, ...], tuple[set[int], int]] = {}
+
+    def adjust(acl: tuple[int, ...], doc: int, count: int, *, add: bool) -> None:
+        if acl not in changes:
+            previous = old_by_acl.get(acl)
+            changes[acl] = (set(previous.document_ids) if previous else set(),
+                            int(previous.vector_count) if previous else 0)
+        docs, vectors = changes[acl]
+        if add:
+            docs.add(doc)
+            vectors += count
+        else:
+            docs.remove(doc)
+            vectors -= count
+        changes[acl] = docs, vectors
+
+    old_doc_acl = {doc: tuple(p.tenant_ids) for p in old_patterns
+                   for doc in p.document_ids if doc in touched_docs}
+    for doc in sorted(touched_docs):
+        before_acl = old_doc_acl.get(doc, ())
+        after_acl = tuple(after_acls.get(doc, ())) if after_counts.get(doc, 0) else ()
+        if before_acl == after_acl and old_counts.get(doc, 0) == after_counts.get(doc, 0):
+            continue
+        if before_acl:
+            adjust(before_acl, doc, old_counts.get(doc, 0), add=False)
+        if after_acl:
+            adjust(after_acl, doc, after_counts.get(doc, 0), add=True)
+
+    result = [p for p in old_patterns if tuple(p.tenant_ids) not in changes]
+    for acl, (docs, vectors) in sorted(changes.items()):
+        if not docs:
+            continue
+        if vectors < 0:
+            raise RuntimeError("Atom vector count became negative; base data and plan are inconsistent")
+        previous = old_by_acl.get(acl)
+        pattern_id = previous.pattern_id if previous else next_pattern_id
+        if previous is None:
+            next_pattern_id += 1
+        result.append(ACLPattern(
+            pattern_id=int(pattern_id), tenant_ids=acl, document_ids=tuple(sorted(docs)),
+            vector_count=vectors, document_count=len(docs),
+            weight=_pattern_weight(vectors, len(acl), weight_tenant_count),
+            score=_pattern_score(vectors, len(acl)), zone=previous.zone if previous else "private"))
+    return sorted(result, key=lambda p: p.pattern_id)
+
+
 def _document_pattern_map(patterns: Iterable[ACLPattern]) -> dict[int, int]:
     result = {}
     for pattern in patterns:
@@ -2916,6 +3431,7 @@ def _assign_new_patterns(
             use_adaptive_ef=True,
         )
 
+    partition_state_cache = {}
     for pattern_id in sorted(new_pattern_ids):
         pattern = patterns_by_id[int(pattern_id)]
         pattern_bit = bit_context.pattern_bits_for((int(pattern_id),))
@@ -2929,17 +3445,27 @@ def _assign_new_patterns(
         for partition in current:
             partition_id = str(partition.partition_id)
             partitions_by_id[partition_id] = partition
-            partition_bits = bit_context.pattern_bits_for(partition.pattern_ids)
+            cached = partition_state_cache.get(partition_id) if 'assignment_cache' in _UPDATE_OPTIMIZATIONS else None
+            if cached is not None and cached[0] is partition:
+                partition_bits, tenant_bits = cached[1], cached[2]
+            else:
+                partition_bits = bit_context.pattern_bits_for(partition.pattern_ids)
+                tenant_bits = bit_context.tenant_bits_for_partition(partition)
+                if 'assignment_cache' in _UPDATE_OPTIMIZATIONS:
+                    partition_state_cache[partition_id] = (partition, partition_bits, tenant_bits)
             partition_bits_by_id[partition_id] = int(partition_bits)
-            tenant_bits = bit_context.tenant_bits_for_partition(partition)
             tenant_bits_by_partition_id[partition_id] = tenant_bits
             for tenant_id in partition.tenant_ids:
                 tenant_partition_ids[int(tenant_id)].append(partition_id)
 
+        rank_cache = {}
         def tenant_partition_rank(tenant_id: int, partition_id: str) -> tuple[float, int, str]:
             partition_bits = int(partition_bits_by_id.get(str(partition_id), 0))
             tenant_bits = tenant_bits_by_partition_id.get(str(partition_id), {})
             before_bits = int(tenant_bits.get(int(tenant_id), 0)) & int(partition_bits)
+            cache_key = (str(partition_id), before_bits)
+            if 'assignment_cache' in _UPDATE_OPTIMIZATIONS and cache_key in rank_cache:
+                return rank_cache[cache_key]
             after_bits = int(before_bits) | int(pattern_bit)
             after_partition_bits = int(partition_bits) | int(pattern_bit)
             before_accessible = bit_context.vector_count_bits(int(before_bits))
@@ -2947,7 +3473,10 @@ def _assign_new_patterns(
             before_vectors = bit_context.vector_count_bits(int(partition_bits))
             after_vectors = bit_context.vector_count_bits(int(after_partition_bits))
             delta_cost = route_cost(after_vectors, after_accessible) - route_cost(before_vectors, before_accessible)
-            return (float(delta_cost), int(after_vectors), str(partition_id))
+            rank = (float(delta_cost), int(after_vectors), str(partition_id))
+            if 'assignment_cache' in _UPDATE_OPTIMIZATIONS:
+                rank_cache[cache_key] = rank
+            return rank
 
         choices_by_tenant: dict[int, list[tuple[tuple[float, int, str], str]]] = {}
         grouped_best_tenants: dict[str, set[int]] = defaultdict(set)
@@ -2979,6 +3508,33 @@ def _assign_new_patterns(
             )[:max_links]
         ]
 
+        global_assignment = None
+        if 'placement' in _UPDATE_OPTIMIZATIONS and current:
+            # Compare complete placements: original proposal and every singleton.
+            # Count the cost imposed on all existing readers exactly once.
+            growth = {}
+            extra = {}
+            for pid, partition in partitions_by_id.items():
+                before_vectors = bit_context.vector_count_bits(partition_bits_by_id[pid])
+                after_vectors = bit_context.vector_count_bits(partition_bits_by_id[pid] | pattern_bit)
+                old_access = {u: bit_context.vector_count_bits(bits & partition_bits_by_id[pid])
+                              for u, bits in tenant_bits_by_partition_id[pid].items()}
+                growth[pid] = sum(route_cost(after_vectors, n) - route_cost(before_vectors, n)
+                                  for n in old_access.values())
+                extra[pid] = {u: route_cost(after_vectors, old_access.get(u, 0) + int(pattern.vector_count))
+                                - route_cost(after_vectors, old_access.get(u, 0)) for u in pattern_tenants}
+
+            def evaluate(pids):
+                assignments = {u: min(pids, key=lambda p: (extra[p][u], p)) for u in pattern_tenants}
+                used = set(assignments.values())
+                delta = sum(growth[p] for p in used) + sum(extra[p][u] for u,p in assignments.items())
+                return (delta, len(used), tuple(sorted(used))), assignments
+
+            candidates = [(pid,) for pid in sorted(partitions_by_id)]
+            if selected_partition_ids:
+                candidates.append(tuple(selected_partition_ids))
+            _, global_assignment = min((evaluate(ids) for ids in candidates), key=lambda x:x[0])
+
         selected_tenants_by_partition: dict[str, set[int]] = defaultdict(set)
         for tenant_id in sorted(pattern_tenants):
             if selected_partition_ids:
@@ -2987,6 +3543,11 @@ def _assign_new_patterns(
                     key=lambda partition_id: tenant_partition_rank(int(tenant_id), str(partition_id)),
                 )
                 selected_tenants_by_partition[str(best_selected_partition_id)].add(int(tenant_id))
+
+        if global_assignment is not None:
+            selected_tenants_by_partition = defaultdict(set)
+            for tenant_id, partition_id in global_assignment.items():
+                selected_tenants_by_partition[partition_id].add(tenant_id)
 
         if not selected_tenants_by_partition:
             best_partition_id = None
@@ -3179,6 +3740,10 @@ def _private_edge_top_d(plan_summary: dict[str, object]) -> int:
 def _save_and_materialize_changed(
     plan: KMeansPlan,
     *,
+    plan_id: int,
+    old_patterns: list[ACLPattern],
+    old_partitions: list[KMeansPartition],
+    old_routes: list[TenantRoute],
     changed_partition_ids: set[str],
     removed_table_names: set[str],
     create_indexes: bool,
@@ -3186,6 +3751,13 @@ def _save_and_materialize_changed(
     vector_index_min_vectors: int,
     repository: KMeansUpdateRepository,
 ) -> dict[str, float]:
+    from . import online
+    if online.enabled():
+        return online.stage(plan,plan_id=plan_id,old_patterns=old_patterns,
+            old_partitions=old_partitions,old_routes=old_routes,
+            changed_partition_ids=changed_partition_ids,removed_table_names=removed_table_names,
+            create_indexes=create_indexes,index_type=index_type,
+            vector_index_min_vectors=vector_index_min_vectors,repository=repository)
     timing: dict[str, float] = {
         "partition_metadata_save_seconds": 0.0,
         "partition_materialize_seconds": 0.0,
@@ -3194,12 +3766,13 @@ def _save_and_materialize_changed(
         "tombstone_clear_seconds": 0.0,
     }
     started_at = time.perf_counter()
-    save_plan(plan, db_connection_factory=repository.db_connection_factory)
+    metadata_counts = save_plan_delta(
+        plan, plan_id=plan_id, old_patterns=old_patterns,
+        old_partitions=old_partitions, old_routes=old_routes,
+        db_connection_factory=repository.db_connection_factory)
+    timing.update(metadata_counts)
     timing["partition_metadata_save_seconds"] = time.perf_counter() - started_at
     valid_table_names = {str(partition.table_name) for partition in plan.partitions}
-    started_at = time.perf_counter()
-    drop_stale_materialized_partitions(valid_table_names | set(removed_table_names), db_connection_factory=repository.db_connection_factory)
-    timing["stale_partition_drop_seconds"] += time.perf_counter() - started_at
     changed = [partition for partition in plan.partitions if str(partition.partition_id) in changed_partition_ids or str(partition.table_name) in removed_table_names]
     timing["materialized_partition_count"] = float(len(changed))
     timing["requested_changed_partition_id_count"] = float(len(changed_partition_ids))
@@ -3209,7 +3782,7 @@ def _save_and_materialize_changed(
         timing["partition_materialize_seconds"] += time.perf_counter() - started_at
     if create_indexes and changed:
         started_at = time.perf_counter()
-        create_indexes_for_partitions(
+        _build_maintenance_indexes(
             changed,
             index_type=index_type,
             vector_index_min_vectors=int(vector_index_min_vectors),
@@ -3227,15 +3800,40 @@ def _save_and_materialize_changed(
         timing["index_build_seconds"] += time.perf_counter() - started_at
     if removed_table_names:
         started_at = time.perf_counter()
-        drop_stale_materialized_partitions(valid_table_names, db_connection_factory=repository.db_connection_factory)
+        conn = repository.db_connection_factory()
+        try:
+            with conn.cursor() as cur:
+                for table_name in sorted(removed_table_names - valid_table_names):
+                    cur.execute(sql.SQL("DROP TABLE IF EXISTS {} CASCADE").format(sql.Identifier(table_name)))
+            conn.commit()
+        finally:
+            conn.close()
         timing["stale_partition_drop_seconds"] += time.perf_counter() - started_at
     started_at = time.perf_counter()
-    repository.clear_tombstones(changed_partition_ids)
+    retired_partition_ids = {p.partition_id for p in old_partitions} - {p.partition_id for p in plan.partitions}
+    repository.clear_tombstones(changed_partition_ids | retired_partition_ids)
     timing["tombstone_clear_seconds"] = time.perf_counter() - started_at
     invalidate_cache()
     return timing
 
 
+def _serialize_update_batch(function):
+    from functools import wraps
+    @wraps(function)
+    def serialized(*args,**kwargs):
+        factory=kwargs.get('db_connection_factory') or _default_db_connection_factory
+        lock=factory()
+        try:
+            with lock.cursor() as cur:cur.execute('SELECT pg_advisory_lock(2026101303)')
+            return function(*args,**kwargs)
+        finally:
+            try:
+                with lock.cursor() as cur:cur.execute('SELECT pg_advisory_unlock(2026101303)')
+            finally:lock.close()
+    return serialized
+
+
+@_serialize_update_batch
 def apply_kmeans_update_batch(
     updates: Iterable[KMeansUpdateItem | dict],
     *,
@@ -3247,12 +3845,71 @@ def apply_kmeans_update_batch(
     index_type: str = "squidhnsw",
     vector_index_min_vectors: int = 1,
     db_connection_factory=None,
+    permission_strategy: str = 'reuse',
+    maintenance_document_ids: Iterable[int] | None = None,
 ) -> KMeansUpdateResult:
     total_started_at = time.perf_counter()
+    from . import online
+    if online.enabled():online.prepare(factory=db_connection_factory or _default_db_connection_factory)
     items = [item if isinstance(item, KMeansUpdateItem) else KMeansUpdateItem.from_mapping(dict(item)) for item in updates]
-    if not items:
+    maintenance_only = maintenance_document_ids is not None
+    if maintenance_only and items:
+        raise ValueError('maintenance-only calls cannot contain update events')
+    if maintenance_only and not enable_maintenance:
+        raise ValueError('maintenance-only calls require enable_maintenance=True')
+    maintenance_docs = {int(d) for d in maintenance_document_ids} if maintenance_only else set()
+    if not items and not maintenance_only:
         raise ValueError("update batch is empty")
-    repository = KMeansUpdateRepository(db_connection_factory=db_connection_factory or _default_db_connection_factory)
+    from . import permission_updates
+    if permission_strategy not in {'reuse','legacy'}:
+        raise ValueError('permission_strategy must be reuse or legacy')
+    factory=db_connection_factory or _default_db_connection_factory
+    permission_only=bool(items) and all(e.operation.lower() in {'acl_update','update_acl','grant','acl_grant','revoke','acl_revoke'}
+        and not e.vectors and e.source_document_id is None for e in items)
+    permission_items=[e for e in items if e.operation.lower() in {'acl_update','update_acl','grant','acl_grant','revoke','acl_revoke'}
+        and not e.vectors and e.source_document_id is None]
+    if permission_strategy=='reuse' and permission_items and not permission_only and (
+            len({e.document_id for e in items})==len(items) and all(e.source_document_id is None for e in items)):
+        # Independent documents commute. Perform physical data repair once, then
+        # publish grant/revoke via inherited copies. The outer advisory lock is
+        # held across both phases; skip recursive acquisition of that lock.
+        permission_docs={e.document_id for e in permission_items}
+        data_items=[e for e in items if e.document_id not in permission_docs]
+        arguments=dict(tau_del=tau_del,max_operations=max_operations,
+            max_new_pattern_partitions=max_new_pattern_partitions,enable_maintenance=enable_maintenance,
+            create_indexes=create_indexes,index_type=index_type,vector_index_min_vectors=vector_index_min_vectors,
+            db_connection_factory=factory)
+        physical=apply_kmeans_update_batch.__wrapped__(data_items,permission_strategy='legacy',**arguments)
+        permissions=apply_kmeans_update_batch.__wrapped__(permission_items,permission_strategy='reuse',**arguments)
+        metadata=dict(physical.metadata)
+        for key in ('update_apply_seconds','maintenance_seconds','tombstone_record_seconds','tombstone_count_recorded'):
+            metadata[key]=sum(r.metadata.get(key,0) for r in (physical,permissions))
+        metadata.update(total_update_batch_seconds=time.perf_counter()-total_started_at,
+            permission_strategy='mixed_data_then_reuse',component_batch_ids=[physical.batch_id,permissions.batch_id],
+            permission_reuse_applied=permissions.metadata.get('permission_strategy')=='reuse',
+            permission_vector_row_mutations=permissions.metadata.get('partition_vector_row_mutations'),
+            physical_stage=physical.metadata,permission_stage=permissions.metadata,
+            memory_budget=permissions.metadata['memory_budget'])
+        metadata['update_count']=physical.metadata.get('update_count',0)+permissions.applied_count
+        metadata['avg_update_seconds']=(physical.metadata.get('avg_update_seconds',0)*physical.metadata.get('update_count',0)
+            +permissions.metadata['update_apply_seconds'])/max(1,metadata['update_count'])
+        metadata['operation_apply_timing_mode']='two_independent_phases'
+        return KMeansUpdateResult(permissions.batch_id,len(items),
+            tuple(sorted(set(physical.affected_partition_ids)|set(permissions.affected_partition_ids))),
+            tuple(sorted(set(physical.rewritten_partition_ids)|set(permissions.rewritten_partition_ids))),
+            tuple(physical.accepted_operations)+tuple(permissions.accepted_operations),metadata)
+    if permission_strategy=='reuse' and permission_only:
+        try:
+            return permission_updates.apply_inherited(items,factory=factory,tau_del=tau_del,enable_maintenance=enable_maintenance)
+        except permission_updates.InheritanceNotApplicable:
+            # No replica exists, or a complete revoke shrinks the original
+            # budget. The inherited transaction rolls back before fallback.
+            pass
+    bridge_started=time.perf_counter()
+    bridge_stats=permission_updates.restore_physical_labels(factory=factory)
+    bridge_rows=sum(bridge_stats.values())
+    bridge_seconds=time.perf_counter()-bridge_started
+    repository = KMeansUpdateRepository(db_connection_factory=factory)
     batch_id = repository.create_batch(items)
 
     plan_summary = get_current_plan_summary(refresh=True, db_connection_factory=repository.db_connection_factory)
@@ -3264,42 +3921,66 @@ def apply_kmeans_update_batch(
     old_partitions = load_current_partitions(refresh=True, db_connection_factory=repository.db_connection_factory)
     old_doc_to_pattern = _document_pattern_map(old_patterns)
 
-    touched_docs = {int(item.document_id) for item in items}
-    old_doc_partitions = {
-        int(document_id): [
-            str(partition.partition_id)
-            for partition in old_partitions
-            if int(document_id) in set(map(int, partition.document_ids))
-        ]
-        for document_id in touched_docs
-    }
+    touched_docs = maintenance_docs if maintenance_only else {int(item.document_id) for item in items}
+    repository.ensure_incremental_indexes()
+    skipped_docs = repository.unchanged_permission_documents(items) if 'skip' in _UPDATE_OPTIMIZATIONS else set()
+    physical_docs = set() if maintenance_only else touched_docs - skipped_docs
+    old_counts = repository.fetch_document_vector_counts(touched_docs)
+    old_doc_partitions: dict[int, list[str]] = defaultdict(list)
+    for partition in old_partitions:
+        for document_id in physical_docs.intersection(partition.document_ids):
+            old_doc_partitions[document_id].append(str(partition.partition_id))
     tombstone_partition_ids = {partition_id for values in old_doc_partitions.values() for partition_id in values}
-    tombstone_count = repository.record_tombstones_for_documents(tombstone_partition_ids, touched_docs, batch_id=int(batch_id))
+    if maintenance_only:
+        tombstone_partition_ids.update(repository.tombstone_counts())
+    tombstone_started_at = time.perf_counter()
+    tombstone_count = repository.record_tombstones_for_documents(
+        tombstone_partition_ids, physical_docs, batch_id=int(batch_id),
+        table_names={p.partition_id: p.table_name for p in old_partitions})
 
+    tombstone_record_seconds = time.perf_counter() - tombstone_started_at
     apply_started_at = time.perf_counter()
     operation_apply_times: dict[str, list[float]] = {"insert": [], "delete": [], "update": []}
-    for item in items:
-        op = str(item.operation).lower()
-        op_key = "delete" if op in {"delete", "remove"} else "insert" if op in {"insert", "upsert"} else "update"
-        item_apply_started_at = time.perf_counter()
-        if op in {"delete", "remove"}:
-            repository.delete_main_document_data(int(item.document_id))
+    batched_acl = bool(items) and 'batch' in _UPDATE_OPTIMIZATIONS and all(
+        e.operation.lower() in {'grant', 'acl_grant', 'revoke', 'acl_revoke'} for e in items)
+    independent_batch = bool(items) and 'batch' in _UPDATE_OPTIMIZATIONS and len(touched_docs) == len(items) and all(
+        e.source_document_id is None and e.operation.lower() in {
+            'insert', 'upsert', 'vector_update', 'update_vector', 'delete', 'remove',
+            'acl_update', 'update_acl', 'grant', 'acl_grant', 'revoke', 'acl_revoke'} for e in items)
+    if independent_batch and not batched_acl:
+        repository.apply_independent_data_batch(items)
+        # Shared transaction time is apportioned, not measured per event.
+        average = (time.perf_counter() - apply_started_at) / len(items)
+        for e in items:
+            key = 'delete' if e.operation.lower() in {'delete', 'remove'} else (
+                'insert' if e.operation.lower() in {'insert', 'upsert'} else 'update')
+            operation_apply_times[key].append(average)
+    elif batched_acl:
+        repository.apply_permission_batch(items)
+        operation_apply_times['update'] = [(time.perf_counter() - apply_started_at) / len(items)] * len(items)
+    else:
+        for item in items:
+            op = str(item.operation).lower()
+            op_key = "delete" if op in {"delete", "remove"} else "insert" if op in {"insert", "upsert"} else "update"
+            item_apply_started_at = time.perf_counter()
+            if op in {"delete", "remove"}:
+                repository.delete_main_document_data(int(item.document_id))
+                operation_apply_times[op_key].append(time.perf_counter() - item_apply_started_at)
+                continue
+            if op in {"insert", "upsert", "vector_update", "update_vector"}:
+                repository.upsert_document_blocks(item)
+            if op in {"insert", "upsert", "acl_update", "update_acl", "vector_update", "update_vector"}:
+                if _item_has_acl_payload(item):
+                    repository.replace_document_acl(int(item.document_id), role_ids=item.role_ids, tenant_ids=item.tenant_ids)
+            elif op in {"acl_grant", "grant"}:
+                # ``role_ids`` is intentionally a delta here, unlike acl_update
+                # where it represents the complete replacement ACL.
+                repository.grant_document_roles(int(item.document_id), item.role_ids)
+            elif op in {"acl_revoke", "revoke"}:
+                # This removes only the listed role-document edges.  It neither
+                # touches Users/UserRoles nor deletes Documents/DocumentBlocks.
+                repository.revoke_document_roles(int(item.document_id), item.role_ids)
             operation_apply_times[op_key].append(time.perf_counter() - item_apply_started_at)
-            continue
-        if op in {"insert", "upsert", "vector_update", "update_vector"}:
-            repository.upsert_document_blocks(item)
-        if op in {"insert", "upsert", "acl_update", "update_acl", "vector_update", "update_vector"}:
-            if _item_has_acl_payload(item):
-                repository.replace_document_acl(int(item.document_id), role_ids=item.role_ids, tenant_ids=item.tenant_ids)
-        elif op in {"acl_grant", "grant"}:
-            # ``role_ids`` is intentionally a delta here, unlike acl_update
-            # where it represents the complete replacement ACL.
-            repository.grant_document_roles(int(item.document_id), item.role_ids)
-        elif op in {"acl_revoke", "revoke"}:
-            # This removes only the listed role-document edges.  It neither
-            # touches Users/UserRoles nor deletes Documents/DocumentBlocks.
-            repository.revoke_document_roles(int(item.document_id), item.role_ids)
-        operation_apply_times[op_key].append(time.perf_counter() - item_apply_started_at)
     update_apply_seconds = time.perf_counter() - apply_started_at
     operation_apply_stats = {
         f"avg_{key}_seconds": (sum(values) / len(values) if values else 0.0)
@@ -3311,7 +3992,13 @@ def apply_kmeans_update_batch(
     maintenance_started_at = time.perf_counter()
     timing: dict[str, float] = {}
     phase_started_at = time.perf_counter()
-    refreshed_patterns = _refresh_patterns(repository, old_patterns)
+    old_metadata = dict(plan_summary.get("metadata", {}) or {})
+    next_pattern_id = max(max(old_patterns_by_id, default=0) + 1,
+                          int(old_metadata.get("update_next_pattern_id", 1)))
+    weight_tenant_count = max(1, int(old_metadata.get("update_weight_tenant_count", plan_summary["tenant_count"])))
+    refreshed_patterns = _refresh_patterns_incremental(
+        repository, old_patterns, touched_docs, old_counts,
+        next_pattern_id=next_pattern_id, weight_tenant_count=weight_tenant_count)
     patterns_by_id = {int(pattern.pattern_id): pattern for pattern in refreshed_patterns}
     refreshed_doc_to_pattern = _document_pattern_map(refreshed_patterns)
     changed_pattern_ids = {
@@ -3327,7 +4014,15 @@ def apply_kmeans_update_batch(
     timing["pattern_refresh_seconds"] = time.perf_counter() - phase_started_at
 
     phase_started_at = time.perf_counter()
-    refreshed_partitions = _rebuild_partitions_with_patterns(
+    content_only = bool(items) and all(
+        e.operation.lower() in {'vector_update', 'update_vector'} and bool(e.vectors)
+        and not _item_has_acl_payload(e) and e.document_id in old_doc_to_pattern
+        and old_counts.get(e.document_id) == len(e.vectors) for e in items)
+    # A content-only batch changes no atom counts, membership or route coverage.
+    # Keep physical tombstone seeds below so required compaction/budget repair runs.
+    if content_only:
+        changed_pattern_ids = set()
+    refreshed_partitions = old_partitions if content_only else _rebuild_partitions_with_patterns(
         old_partitions,
         patterns_by_id,
         changed_pattern_ids=set(changed_pattern_ids),
@@ -3335,14 +4030,15 @@ def apply_kmeans_update_batch(
     partition_ids_before_new_assignment = {str(partition.partition_id) for partition in refreshed_partitions}
     memory_budget = _memory_budget(plan_summary, refreshed_patterns)
     top_d = _private_edge_top_d(plan_summary)
-    refreshed_partitions, new_assignment_partitions, new_assignment_metadata = _assign_new_patterns(
+    refreshed_partitions, new_assignment_partitions, new_assignment_metadata = (
+        (refreshed_partitions, set(), {}) if content_only else _assign_new_patterns(
         refreshed_partitions,
         new_pattern_ids,
         patterns_by_id,
         ef_search=_ef_search(plan_summary),
         memory_budget=int(memory_budget),
         max_partition_links_per_pattern=int(max_new_pattern_partitions),
-    )
+    ))
     new_physical_partition_ids = {
         str(partition.partition_id)
         for partition in refreshed_partitions
@@ -3356,12 +4052,20 @@ def apply_kmeans_update_batch(
         for partition in refreshed_partitions
         if set(map(int, partition.pattern_ids)) & changed_pattern_ids
     } | set(new_assignment_partitions)
-    query_affected_ids, affected_region_metadata = _affected_region(
+    query_affected_ids, affected_region_metadata = (
+        (set(), {}) if content_only else _affected_region(
         refreshed_partitions,
         patterns_by_id,
         query_direct_partition_ids,
         top_d=int(top_d),
-    )
+    ))
+    if 'early_purge' in _UPDATE_OPTIMIZATIONS and enable_maintenance:
+        from .physical_maintenance import maintain_partition_storage
+        purge_stats = maintain_partition_storage(old_partitions,
+            db_connection_factory=repository.db_connection_factory,
+            purge=True, vacuum=False, analyze=False)
+        timing['early_purge_seconds'] = purge_stats['seconds']
+        timing['early_purge_rows'] = purge_stats['deleted_rows']
     tombstones_by_partition = repository.tombstone_counts()
     global_compact_ids = {
         str(partition.partition_id)
@@ -3379,12 +4083,13 @@ def apply_kmeans_update_batch(
     memory_pair_seed_ids = set(compact_ids) | set(tombstone_partition_ids) | set(new_assignment_partitions)
     if not memory_pair_seed_ids:
         memory_pair_seed_ids = set(query_direct_partition_ids)
-    memory_pair_region_ids, memory_pair_region_raw_metadata = _affected_region(
+    memory_pair_region_ids, memory_pair_region_raw_metadata = (
+        (set(), {}) if content_only and memory_now <= memory_budget else _affected_region(
         refreshed_partitions,
         patterns_by_id,
         memory_pair_seed_ids,
         top_d=int(top_d),
-    )
+    ))
     memory_pair_region_metadata = {
         "memory_pair_seed_partition_count": int(len({str(value) for value in memory_pair_seed_ids})),
         "memory_pair_region_partition_count": int(len(memory_pair_region_ids)),
@@ -3445,28 +4150,33 @@ def apply_kmeans_update_batch(
             compact_partition_ids=set(compact_ids),
         )
     else:
+        # Keep threshold-based tombstone cleanup without searching new layouts.
         planner = _LocalPlanner(
             ef_search=_ef_search(plan_summary),
             memory_budget=int(memory_budget),
             tau_del=float(tau_del),
             max_operations=int(max_operations),
         )
-        accepted, maintenance_selection_metadata = planner.plan_query_refinement(
-            affected_partitions,
-            patterns_by_id,
+        accepted = planner.compact_candidates(
+            [p for p in refreshed_partitions if str(p.partition_id) in compact_ids],
             tombstones_by_partition,
-            memory_now=int(memory_now),
-            top_d=int(top_d),
-            used_partition_ids={str(partition.partition_id) for partition in refreshed_partitions},
-            optimization_partition_ids=set(query_affected_ids),
-            compact_partition_ids=set(compact_ids),
         )
-        maintenance_selection_metadata.update(
-            {
-                "maintenance_skipped_under_budget": 0,
-                "under_budget_query_optimization": 1,
-            }
-        )
+        maintenance_selection_metadata = {
+            "under_budget_query_optimization": 0,
+            "accepted_operation_count": len(accepted),
+            "update_candidate_count": len(accepted),
+            "compact_candidate_count": len(accepted),
+            "memory_budget_satisfied": 1,
+            "memory_after_selection": int(memory_now) + sum(c.delta_memory for c in accepted),
+            "local_maintenance_stop_reason_code": 4,
+        }
+    maintenance_selection_metadata["query_maintenance_policy"] = "existing_copy_routes_only"
+    maintenance_selection_metadata["accepted_operation_trace"] = [
+        {"operation": c.op_type, "input_partitions": list(c.partition_ids),
+         "output_partitions": [str(p.partition_id) for p in c.payload.get("new_partitions", [])],
+         "delta_memory": int(c.delta_memory), "predicted_delta_cost": float(c.delta_latency)}
+        for c in accepted
+    ]
     timing["maintenance_planning_seconds"] = time.perf_counter() - phase_started_at
     print(
         f"[kmeans-update] batch {batch_id}: maintenance selected {len(accepted)} ops "
@@ -3475,6 +4185,11 @@ def apply_kmeans_update_batch(
     )
     phase_started_at = time.perf_counter()
     planned_partitions, rewritten_partition_ids = _apply_candidates(refreshed_partitions, accepted)
+    # Versioned builds may use table names that cannot be derived from the ID.
+    old_table_names = {p.partition_id: p.table_name for p in old_partitions}
+    for partition in planned_partitions:
+        if partition.partition_id in old_table_names:
+            partition.table_name = old_table_names[partition.partition_id]
     rewritten_partition_ids.update(new_physical_partition_ids)
     timing["apply_candidates_seconds"] = time.perf_counter() - phase_started_at
 
@@ -3490,12 +4205,24 @@ def apply_kmeans_update_batch(
             affected_tenant_ids.add(int(candidate.payload["worst_tenant"]))
         for partition in candidate.payload.get("new_partitions", []) or []:
             affected_tenant_ids.update(int(tenant_id) for tenant_id in partition.tenant_ids)
-    planned_partitions, routes, route_repair_metadata = _repair_routes_greedy(
+    if 'routes' in _UPDATE_OPTIMIZATIONS:
+        # Partition growth affects old readers even when their permissions did not change.
+        changed_physical_ids = set(new_assignment_partitions) | set(rewritten_partition_ids)
+        changed_physical_ids.update(p.partition_id for p in old_partitions
+            if set(p.pattern_ids) & changed_pattern_ids)
+        affected_tenant_ids.update(r.tenant_id for r in old_routes if r.partition_id in changed_physical_ids)
+        affected_tenant_ids.update(u for p in planned_partitions if p.partition_id in changed_physical_ids for u in p.tenant_ids)
+    preserve_content_routes = content_only and not accepted
+    planned_partitions, routes, route_repair_metadata = (
+        (planned_partitions, old_routes, {'route_repair_tenant_count': 0,
+            'route_repair_route_count': len(old_routes), 'content_routes_preserved': 1})
+        if preserve_content_routes else _repair_routes_greedy(
         planned_partitions,
         patterns_by_id,
         affected_tenant_ids=affected_tenant_ids,
         existing_routes=old_routes,
-    )
+        ef_search=_ef_search(plan_summary),
+    ))
     timing["route_repair_seconds"] = time.perf_counter() - phase_started_at
     print(
         f"[kmeans-update] batch {batch_id}: repaired {route_repair_metadata.get('route_repair_tenant_count', 0)} tenants, "
@@ -3510,9 +4237,14 @@ def apply_kmeans_update_batch(
         {
             "algorithm": "private_core_star_split_merge_v16",
             "update_enabled": True,
+            "update_optimizations": sorted(_UPDATE_OPTIMIZATIONS),
             "update_maintenance_enabled": bool(enable_maintenance),
             "update_last_batch_id": int(batch_id),
             "update_last_batch_size": int(len(items)),
+            "update_next_pattern_id": max(next_pattern_id, max(patterns_by_id, default=0) + 1),
+            "update_weight_tenant_count": weight_tenant_count,
+            "update_pattern_refresh_mode": "document_delta",
+            "tenant_count": len({u for p in refreshed_patterns for u in p.tenant_ids}),
             "update_memory_budget": int(memory_budget),
             "update_memory_before_selection": int(memory_now),
             "update_selection_mode": str(selection_mode),
@@ -3536,6 +4268,10 @@ def apply_kmeans_update_batch(
     )
     save_materialize_timing = _save_and_materialize_changed(
         plan,
+        plan_id=int(plan_summary["plan_id"]),
+        old_patterns=old_patterns,
+        old_partitions=old_partitions,
+        old_routes=old_routes,
         changed_partition_ids=rewritten_partition_ids,
         removed_table_names=removed_table_names,
         create_indexes=bool(create_indexes),
@@ -3554,18 +4290,73 @@ def apply_kmeans_update_batch(
 
     # Incremental inserts into unchanged partitions that gained newly inserted documents.
     phase_started_at = time.perf_counter()
-    for item in items:
-        pattern_id = refreshed_doc_to_pattern.get(int(item.document_id))
+    acl_only_document_ids = {int(e.document_id) for e in items}
+    acl_only_document_ids.difference_update(int(e.document_id) for e in items
+        if e.operation.lower() not in {'grant', 'acl_grant', 'revoke', 'acl_revoke', 'acl_update', 'update_acl'})
+    insert_groups = defaultdict(list)
+    for document_id in sorted(physical_docs):
+        pattern_id = refreshed_doc_to_pattern.get(document_id)
         if pattern_id is None:
             continue
         for partition in planned_partitions:
-            if int(pattern_id) not in set(map(int, partition.pattern_ids)):
-                continue
-            if str(partition.partition_id) in rewritten_partition_ids:
-                continue
-            repository.insert_document_into_partition(partition, int(pattern_id), int(item.document_id))
+            if int(pattern_id) in partition.pattern_ids and str(partition.partition_id) not in rewritten_partition_ids:
+                insert_groups[str(partition.partition_id)].append((document_id, int(pattern_id)))
+    deferred_definitions = []
+    try:
+        insert_jobs=[p for p in planned_partitions if insert_groups.get(str(p.partition_id))]
+        parallel_writes=online.enabled() and 'batch' in _UPDATE_OPTIMIZATIONS and 'parallel_indexes' in _UPDATE_OPTIMIZATIONS and len(insert_jobs)>1
+        if parallel_writes:
+            workers=_recommended_worker_count(len(insert_jobs))
+            timing['incremental_data_write_workers']=workers
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures=[executor.submit(repository.insert_documents_into_partition,p,
+                    insert_groups[str(p.partition_id)],acl_only_document_ids=acl_only_document_ids,
+                    defer_vector_indexes=False) for p in insert_jobs]
+                for future in futures:
+                    deferred_definitions.extend(future.result() or [])
+        for partition in (() if parallel_writes else planned_partitions):
+            assignments = insert_groups.get(str(partition.partition_id), [])
+            if 'batch' in _UPDATE_OPTIMIZATIONS:
+                definitions = repository.insert_documents_into_partition(partition, assignments,
+                    acl_only_document_ids=acl_only_document_ids,
+                    defer_vector_indexes=bool(create_indexes and index_type.lower() in {'hnsw', 'squidhnsw'}
+                        and 'deferred_indexes' in _UPDATE_OPTIMIZATIONS
+                        and sum(int(old_counts.get(d, 0)) for d, _pid in assignments)
+                            >= float(tau_del) * max(1, int(partition.vector_count))))
+                deferred_definitions.extend(definitions or [])
+            else:
+                for document_id, pattern_id in assignments:
+                    repository.insert_document_into_partition(partition, pattern_id, document_id)
+    finally:
+        timing['incremental_data_write_seconds'] = time.perf_counter() - phase_started_at
+        rebuild_started_at = time.perf_counter()
+        _restore_deferred_vector_indexes(deferred_definitions, db_connection_factory=repository.db_connection_factory)
+        timing['deferred_vector_index_build_seconds'] = time.perf_counter() - rebuild_started_at
+        timing['deferred_vector_index_count'] = len(deferred_definitions)
     timing["incremental_insert_seconds"] = time.perf_counter() - phase_started_at
 
+    if 'early_purge' in _UPDATE_OPTIMIZATIONS and enable_maintenance:
+        from .physical_maintenance import maintain_partition_storage
+        maintenance_partitions = planned_partitions
+        if 'targeted_analyze' in _UPDATE_OPTIMIZATIONS:
+            modified_ids = set(insert_groups) | set(rewritten_partition_ids) | set(purge_stats['cleared_partition_ids'])
+            maintenance_partitions = [p for p in planned_partitions if str(p.partition_id) in modified_ids]
+        vacuum_stats = maintain_partition_storage(maintenance_partitions,
+            db_connection_factory=repository.db_connection_factory,
+            purge=False, vacuum='analyze_only' not in _UPDATE_OPTIMIZATIONS, analyze=True)
+        timing['post_update_analyze_seconds' if 'analyze_only' in _UPDATE_OPTIMIZATIONS else 'post_update_vacuum_seconds'] = vacuum_stats['seconds']
+        timing['post_update_maintained_partitions'] = len(maintenance_partitions)
+    if enable_maintenance and 'early_purge' not in _UPDATE_OPTIMIZATIONS:
+        # Analyze only changed physical tables, including delete-only/tombstoned
+        # tables. Leave the existing compaction and HNSW rebuild policies intact.
+        from .physical_maintenance import maintain_partition_storage
+        modified_ids = set(insert_groups) | set(rewritten_partition_ids) | tombstone_partition_ids
+        stats_partitions = [p for p in planned_partitions if p.partition_id in modified_ids]
+        stats = maintain_partition_storage(stats_partitions,
+            db_connection_factory=repository.db_connection_factory,
+            purge=False, vacuum=False, analyze=True)
+        timing['post_update_analyze_seconds'] = stats['seconds']
+        timing['post_update_maintained_partitions'] = len(stats_partitions)
     maintenance_seconds = time.perf_counter() - maintenance_started_at
     total_seconds = time.perf_counter() - total_started_at
     print(
@@ -3584,6 +4375,12 @@ def apply_kmeans_update_batch(
         f"maintenance_total={maintenance_seconds:.4f}s",
         flush=True,
     )
+    if online.enabled():
+        timing.update(online.publish(repository,document_ids=touched_docs))
+        maintenance_seconds=time.perf_counter()-maintenance_started_at
+        total_seconds=time.perf_counter()-total_started_at
+    else:
+        permission_updates.publish_physical_generation(factory=factory,document_ids=touched_docs)
     return KMeansUpdateResult(
         batch_id=int(batch_id),
         applied_count=int(len(items)),
@@ -3591,12 +4388,27 @@ def apply_kmeans_update_batch(
         rewritten_partition_ids=tuple(sorted(rewritten_partition_ids)),
         accepted_operations=tuple(accepted),
         metadata={
+            "permission_label_bridge_rows": bridge_rows,
+            **{"permission_bridge_"+name:value for name,value in bridge_stats.items()},
+            "permission_strategy": "legacy_physical_repair",
+            "maintenance_only": maintenance_only,
+            "maintenance_seed_document_count": len(maintenance_docs),
+            "permission_label_bridge_seconds": bridge_seconds,
+            "content_only_layout_fast_path": bool(content_only),
+            "base_data_write_mode": ('independent_batch' if independent_batch and not batched_acl
+                                     else 'permission_batch' if batched_acl else 'ordered_events'),
+            "operation_apply_timing_mode": ('apportioned_batch' if independent_batch or batched_acl else 'per_event'),
             "update_apply_seconds": float(update_apply_seconds),
             **operation_apply_stats,
             "maintenance_seconds": float(maintenance_seconds),
             "total_update_batch_seconds": float(total_seconds),
             "vector_index_min_vectors": int(vector_index_min_vectors),
             "tombstone_count_recorded": int(tombstone_count),
+            "tombstone_record_seconds": tombstone_record_seconds,
+            "physical_noop_document_count": len(skipped_docs),
+            "incremental_insert_partition_count": len(insert_groups),
+            "incremental_insert_document_copies": sum(map(len, insert_groups.values())),
+            "update_optimizations": sorted(_UPDATE_OPTIMIZATIONS),
             "candidate_count": int(maintenance_selection_metadata.get("update_candidate_count", 0)),
             **new_assignment_metadata,
             **affected_region_metadata,
@@ -3608,3 +4420,17 @@ def apply_kmeans_update_batch(
             "selection_mode": str(selection_mode),
         },
     )
+
+
+def maintain_kmeans_layout(*, document_ids: Iterable[int] = (), **kwargs) -> KMeansUpdateResult:
+    """Repair a published layout without replaying any base-data or ACL events.
+
+    First publish a batch with ``enable_maintenance=False``. The caller can then
+    observe that searchable state and run this function in a background worker.
+    Current tombstones and document seeds retain the existing local planner and
+    compaction policy. Calls share the normal writer serialization lock.
+    """
+    if 'enable_maintenance' in kwargs or 'maintenance_document_ids' in kwargs:
+        raise ValueError('maintenance controls are owned by maintain_kmeans_layout')
+    return apply_kmeans_update_batch([], maintenance_document_ids=document_ids,
+                                     enable_maintenance=True, **kwargs)

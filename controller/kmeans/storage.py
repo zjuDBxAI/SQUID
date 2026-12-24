@@ -192,6 +192,11 @@ def initialize_schema(*, db_connection_factory=_default_db_connection_factory) -
     conn = db_connection_factory()
     try:
         with conn.cursor() as cur:
+            from . import online
+            if online.enabled():
+                cur.execute('SELECT to_regclass(%s)', [online.STATE])
+                if cur.fetchone()[0]:
+                    return
             cur.execute(
                 f"""
                 CREATE TABLE IF NOT EXISTS {PLAN_TABLE} (
@@ -462,6 +467,97 @@ def save_plan(
     finally:
         conn.close()
 
+def save_plan_delta(
+    plan: KMeansPlan, *, plan_id: int, old_patterns, old_partitions, old_routes,
+    db_connection_factory=_default_db_connection_factory,
+) -> dict[str, int]:
+    """Persist only changed rows, retaining the active plan and unrelated rows.
+
+    This is exclusively the incremental-update path.  Initial/versioned builds
+    continue to use save_plan.  All metadata changes share one transaction.
+    """
+    previous_patterns = {p.pattern_id: p for p in old_patterns}
+    previous_partitions = {p.partition_id: p for p in old_partitions}
+    def route_value(r):
+        # Vector counts are derived by load_tenant_routes, not stored in routes.
+        return (r.tenant_id, r.cluster_id, r.route_kind, r.partition_id,
+                r.table_name, tuple(r.pattern_ids))
+    previous_routes = {(r.tenant_id, r.partition_id): route_value(r) for r in old_routes}
+    patterns = {p.pattern_id: p for p in plan.patterns}
+    partitions = {p.partition_id: p for p in plan.partitions}
+    routes = {(r.tenant_id, r.partition_id): route_value(r) for r in plan.tenant_routes}
+    deleted_patterns = sorted(previous_patterns.keys() - patterns.keys())
+    deleted_partitions = sorted(previous_partitions.keys() - partitions.keys())
+    deleted_routes = sorted(previous_routes.keys() - routes.keys())
+    pattern_rows = [(p.pattern_id, plan_id, list(p.tenant_ids), list(p.document_ids),
+                     p.document_count, p.vector_count, p.weight,
+                     _json_dumps({"score": float(p.score), "zone": str(p.zone)}))
+                    for key, p in patterns.items() if previous_patterns.get(key) != p]
+    partition_rows = [(p.partition_id, plan_id, p.cluster_id, p.partition_kind, p.table_name,
+                       p.document_count, p.vector_count, list(p.tenant_ids), list(p.pattern_ids),
+                       list(p.document_ids), _json_dumps(p.document_pattern_pairs), _json_dumps(p.metadata))
+                      for key, p in partitions.items() if previous_partitions.get(key) != p]
+    route_rows = [(value[0], plan_id, *value[1:-1], list(value[-1]))
+                  for key, value in routes.items() if previous_routes.get(key) != value]
+    stats = {"metadata_patterns_upserted": len(pattern_rows),
+             "metadata_patterns_deleted": len(deleted_patterns),
+             "metadata_partitions_upserted": len(partition_rows),
+             "metadata_partitions_deleted": len(deleted_partitions),
+             "metadata_routes_upserted": len(route_rows),
+             "metadata_routes_deleted": len(deleted_routes)}
+    conn = db_connection_factory()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql.SQL(
+                "UPDATE {} SET cluster_count=%s, tenant_count=%s, partition_count=%s, "
+                "document_count=%s, vector_count=%s, metadata=%s::jsonb WHERE plan_id=%s"
+            ).format(sql.Identifier(PLAN_TABLE)), [
+                int(plan.metadata.get("cluster_count", len(partitions))), len(plan.tenant_to_cluster),
+                len(partitions), int(plan.metadata.get("document_count", 0)),
+                int(plan.metadata.get("partition_vector_count", 0)), _json_dumps(plan.metadata), plan_id])
+            if cur.rowcount != 1:
+                raise RuntimeError("Active plan disappeared during incremental update")
+            if deleted_routes:
+                execute_values(cur, f"DELETE FROM {ROUTE_TABLE} r USING (VALUES %s) AS d(tenant_id, partition_id) "
+                               f"WHERE r.plan_id={int(plan_id)} AND r.tenant_id=d.tenant_id AND r.partition_id=d.partition_id",
+                               deleted_routes)
+            for table, key, values in ((PARTITION_TABLE, "partition_id", deleted_partitions),
+                                       (PATTERN_TABLE, "pattern_id", deleted_patterns)):
+                if values:
+                    cur.execute(sql.SQL("DELETE FROM {} WHERE plan_id=%s AND {}=ANY(%s)").format(
+                        sql.Identifier(table), sql.Identifier(key)), [plan_id, values])
+            if pattern_rows:
+                execute_values(cur, f"""INSERT INTO {PATTERN_TABLE}
+                    (pattern_id, plan_id, tenant_ids, document_ids, document_count, vector_count, weight, metadata)
+                    VALUES %s ON CONFLICT (plan_id, pattern_id) DO UPDATE SET
+                    tenant_ids=EXCLUDED.tenant_ids, document_ids=EXCLUDED.document_ids,
+                    document_count=EXCLUDED.document_count, vector_count=EXCLUDED.vector_count,
+                    weight=EXCLUDED.weight, metadata=EXCLUDED.metadata""", pattern_rows,
+                    template="(%s,%s,%s,%s,%s,%s,%s,%s::jsonb)")
+            if partition_rows:
+                execute_values(cur, f"""INSERT INTO {PARTITION_TABLE}
+                    (partition_id, plan_id, cluster_id, partition_kind, table_name, document_count,
+                     vector_count, tenant_ids, pattern_ids, document_ids, document_pattern_pairs, metadata)
+                    VALUES %s ON CONFLICT (partition_id) DO UPDATE SET
+                    plan_id=EXCLUDED.plan_id, cluster_id=EXCLUDED.cluster_id, partition_kind=EXCLUDED.partition_kind,
+                    table_name=EXCLUDED.table_name, document_count=EXCLUDED.document_count,
+                    vector_count=EXCLUDED.vector_count, tenant_ids=EXCLUDED.tenant_ids,
+                    pattern_ids=EXCLUDED.pattern_ids, document_ids=EXCLUDED.document_ids,
+                    document_pattern_pairs=EXCLUDED.document_pattern_pairs, metadata=EXCLUDED.metadata""",
+                    partition_rows, template="(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb)")
+            if route_rows:
+                execute_values(cur, f"""INSERT INTO {ROUTE_TABLE}
+                    (tenant_id, plan_id, cluster_id, route_kind, partition_id, table_name, pattern_ids)
+                    VALUES %s ON CONFLICT (plan_id, tenant_id, partition_id) DO UPDATE SET
+                    cluster_id=EXCLUDED.cluster_id, route_kind=EXCLUDED.route_kind,
+                    table_name=EXCLUDED.table_name, pattern_ids=EXCLUDED.pattern_ids""", route_rows)
+        conn.commit()
+    finally:
+        conn.close()
+        invalidate_cache()
+    return stats
+
+
 def get_current_plan_summary(*, refresh: bool = False, db_connection_factory=_default_db_connection_factory) -> Optional[dict[str, object]]:
     global _CACHED_PLAN_SUMMARY
     if not refresh and _CACHED_PLAN_SUMMARY is not None:
@@ -547,6 +643,10 @@ def load_current_partitions(*, refresh: bool = False, db_connection_factory=_def
 
 
 def load_tenant_routes(tenant_id: int, *, refresh: bool = False, db_connection_factory=_default_db_connection_factory) -> list[TenantRoute]:
+    from . import permission_updates,online
+    pinned=online.request()
+    if pinned is not None:return list(pinned['routes'].get(int(tenant_id),()))
+    permission_updates.synchronize(factory=db_connection_factory)
     global _CACHED_TENANT_ROUTES
     tenant_id = int(tenant_id)
     if not refresh and tenant_id in _CACHED_TENANT_ROUTES:
@@ -607,6 +707,8 @@ def load_tenant_routes(tenant_id: int, *, refresh: bool = False, db_connection_f
         )
         for row in rows
     ]
+    routes=permission_updates.correct_route_counts(routes,
+        load_current_partitions(db_connection_factory=db_connection_factory),factory=db_connection_factory)
     _CACHED_TENANT_ROUTES[tenant_id] = routes
     return routes
 
@@ -697,6 +799,8 @@ def materialize_partition(partition: KMeansPartition, *, db_connection_factory=_
                     """
                 ).format(sql.Identifier(partition.table_name), dimension=sql.SQL(str(vector_dimension)))
             )
+            from . import online
+            online.labels_for_new_table(cur,partition.table_name)
             cur.execute(
                 """
                 CREATE TEMP TABLE IF NOT EXISTS temp_kmeans_partition_document_patterns (

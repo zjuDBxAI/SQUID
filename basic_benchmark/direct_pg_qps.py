@@ -32,6 +32,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from services.config import get_db_connection  # noqa: E402
+from controller.kmeans.live_rows import live_partition_source  # noqa: E402
 from controller.baseline.HQI.qd_tree import (  # noqa: E402
     DEFAULT_QD_TREE_PARTITION_PREFIX as HQI_DEFAULT_PARTITION_PREFIX,
     _collect_partition_document_ids_for_user as hqi_collect_partition_document_ids_for_user,
@@ -57,6 +58,27 @@ class Route:
     cluster_id: int = 0
     partition_id: str = ""
     doc_ids: tuple[int, ...] = ()
+    tombstone_table: str = ""
+
+
+def _route_source(route: Route):
+    if route.tombstone_table:
+        return live_partition_source(route.table_name, route.partition_id, route.pattern_ids,
+                                     tombstone_table=route.tombstone_table)
+    return sql.Identifier(route.table_name)
+
+
+def _route_visibility_key(route: Route):
+    from controller.kmeans import permission_updates
+    from controller.kmeans import online
+    pinned=online.request()
+    generation=(pinned['context'],pinned['epoch']) if pinned is not None else permission_updates._cache_generation
+    return (route.tombstone_table,route.partition_id,route.pattern_ids,generation) if route.tombstone_table else ()
+
+
+def _requires_outer_pattern_filter(route: Route, requested: bool) -> bool:
+    from controller.kmeans import permission_updates
+    return requested and not permission_updates.uses_inherited_source(route.table_name)
 
 
 @dataclass(frozen=True)
@@ -86,11 +108,11 @@ class WorkerResult:
 
 class PreparedRouteCache:
     def __init__(self) -> None:
-        self._prepared: set[tuple[str, bool, tuple[tuple[str, str], ...]]] = set()
+        self._prepared: set[tuple] = set()
 
     @staticmethod
     def _statement_name(route: Route, use_sql_filter: bool, settings: tuple[tuple[str, str], ...]) -> str:
-        suffix = abs(hash((route.table_name, use_sql_filter, settings)))
+        suffix = abs(hash((route.table_name, use_sql_filter, settings, _route_visibility_key(route))))
         return f"direct_pg_qps_{suffix}"
 
     def execute(
@@ -103,7 +125,8 @@ class PreparedRouteCache:
         use_sql_filter: bool,
         settings: tuple[tuple[str, str], ...] = (),
     ) -> list[tuple]:
-        key = (route.table_name, bool(use_sql_filter), tuple(settings))
+        use_sql_filter=_requires_outer_pattern_filter(route,use_sql_filter)
+        key = (route.table_name, bool(use_sql_filter), tuple(settings), _route_visibility_key(route))
         statement_name = self._statement_name(route, bool(use_sql_filter), tuple(settings))
         if key not in self._prepared:
             prefix = _settings_prefix(settings) if settings else sql.SQL("")
@@ -111,15 +134,15 @@ class PreparedRouteCache:
                 statement = prefix + sql.SQL(
                     "PREPARE {}(vector, integer[], integer) AS "
                     "SELECT block_id, document_id, vector <-> $1 AS distance "
-                    "FROM {} WHERE pattern_id = ANY($2) "
+                    "FROM {} AS partition_table WHERE pattern_id = ANY($2) "
                     "ORDER BY vector <-> $1 LIMIT $3"
-                ).format(sql.Identifier(statement_name), sql.Identifier(route.table_name))
+                ).format(sql.Identifier(statement_name), _route_source(route))
             else:
                 statement = prefix + sql.SQL(
                     "PREPARE {}(vector, integer) AS "
                     "SELECT block_id, document_id, vector <-> $1 AS distance "
-                    "FROM {} ORDER BY vector <-> $1 LIMIT $2"
-                ).format(sql.Identifier(statement_name), sql.Identifier(route.table_name))
+                    "FROM {} AS partition_table ORDER BY vector <-> $1 LIMIT $2"
+                ).format(sql.Identifier(statement_name), _route_source(route))
             cur.execute(statement)
             self._prepared.add(key)
         prefix = _settings_prefix(settings) if settings else sql.SQL("")
@@ -160,7 +183,7 @@ def round_robin_batches(values: list[Query], count: int) -> list[list[Query]]:
 
 
 def table_exists(cur, table_name: str) -> bool:
-    cur.execute("SELECT to_regclass(%s) IS NOT NULL", [f"public.{table_name}"])
+    cur.execute("SELECT to_regclass(%s) IS NOT NULL", [table_name])
     return bool(cur.fetchone()[0])
 
 
@@ -367,6 +390,13 @@ def load_db_sampled_queries(limit: int, topk: int) -> list[Query]:
 
 def load_ours_routes(selection: PlanSelection | None = None) -> dict[int, tuple[Route, ...]]:
     selection = selection or PlanSelection(method="ours")
+    from controller.kmeans import permission_updates,storage
+    active=permission_updates.synchronize(factory=get_db_connection)
+    updated_plan=permission_updates._context[2]>0
+    if updated_plan and selection.plan_id not in (None,permission_updates._context[4]):
+        raise RuntimeError('Selected versioned plan is stale after incremental updates; query the current plan')
+    inherited=bool(active and selection.plan_id in (None,permission_updates._context[4]))
+    inherited_parts={p.partition_id:p for p in storage.load_current_partitions(refresh=True,db_connection_factory=get_db_connection)} if inherited else {}
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
@@ -374,6 +404,11 @@ def load_ours_routes(selection: PlanSelection | None = None) -> dict[int, tuple[
             partition_table = _versioned_relation(selection, "partition_metadata") or "kmeans_current_partitions"
             pattern_table = _versioned_relation(selection, "pattern_metadata") or "kmeans_current_patterns"
             route_table = _versioned_relation(selection, "route_metadata") or "kmeans_current_routes"
+            if updated_plan:
+                # This registered plan is being incrementally updated. Its old
+                # registry metadata snapshot must not override the live routes.
+                plan_table,partition_table,pattern_table,route_table=(
+                    'kmeans_current_plan','kmeans_current_partitions','kmeans_current_patterns','kmeans_current_routes')
             if not table_exists(cur, plan_table) or not table_exists(cur, route_table):
                 raise RuntimeError("OURS metadata is not materialized")
             if selection.plan_id is None:
@@ -384,6 +419,7 @@ def load_ours_routes(selection: PlanSelection | None = None) -> dict[int, tuple[
                 plan_id = int(selection.plan_id)
             if plan_id is None:
                 raise RuntimeError("OURS has no active plan")
+            tombstone_table = "kmeans_update_tombstones" if table_exists(cur, "kmeans_update_tombstones") else ""
             cur.execute(
                 sql.SQL(
                     """
@@ -415,7 +451,14 @@ def load_ours_routes(selection: PlanSelection | None = None) -> dict[int, tuple[
                 [int(plan_id)],
             )
             loaded: dict[int, list[Route]] = {}
-            for tenant_id, table_name, pattern_ids, partition_vectors, visible_vectors, cluster_id, partition_id in cur.fetchall():
+            route_rows=cur.fetchall()
+            if inherited:
+                parts=inherited_parts
+                cur.execute(sql.SQL('SELECT document_id,vector_count FROM {}').format(sql.Identifier(permission_updates.COUNTS)))
+                counts=dict(cur.fetchall())
+                route_rows=[(u,t,ids,n,sum(counts[d] for d,pid in parts[str(p)].document_pattern_pairs if pid in set(ids)),cl,p)
+                    for u,t,ids,n,v,cl,p in route_rows]
+            for tenant_id, table_name, pattern_ids, partition_vectors, visible_vectors, cluster_id, partition_id in route_rows:
                 partition_count = int(partition_vectors or 0)
                 visible_count = int(visible_vectors or 0)
                 loaded.setdefault(int(tenant_id), []).append(
@@ -427,6 +470,7 @@ def load_ours_routes(selection: PlanSelection | None = None) -> dict[int, tuple[
                         accessible_vectors=visible_count,
                         cluster_id=int(cluster_id or 0),
                         partition_id=str(partition_id),
+                        tombstone_table=tombstone_table,
                     )
                 )
             return _filter_valid_routes(loaded)
@@ -645,19 +689,20 @@ def _execute_ann_route(
     settings: tuple[tuple[str, str], ...] = (),
 ) -> list[tuple]:
     """Execute one route; optional GUCs are evaluated before its index scan."""
+    use_sql_filter=_requires_outer_pattern_filter(route,use_sql_filter)
     prefix = _settings_prefix(settings) if settings else sql.SQL("")
     if use_sql_filter:
         statement = prefix + sql.SQL(
             "SELECT block_id, document_id, vector <-> %s::vector AS distance "
-            "FROM {} WHERE pattern_id = ANY(%s) "
+            "FROM {} AS partition_table WHERE pattern_id = ANY(%s) "
             "ORDER BY vector <-> %s::vector LIMIT %s"
-        ).format(sql.Identifier(route.table_name))
+        ).format(_route_source(route))
         params = [query_vector, list(route.pattern_ids), query_vector, topk]
     else:
         statement = prefix + sql.SQL(
             "SELECT block_id, document_id, vector <-> %s::vector AS distance "
-            "FROM {} ORDER BY vector <-> %s::vector LIMIT %s"
-        ).format(sql.Identifier(route.table_name))
+            "FROM {} AS partition_table ORDER BY vector <-> %s::vector LIMIT %s"
+        ).format(_route_source(route))
         params = [query_vector, query_vector, topk]
     cur.execute(statement, params)
     return [
@@ -685,8 +730,8 @@ def _execute_ann_route_client_filter(
     prefix = _settings_prefix(settings) if settings else sql.SQL("")
     statement = prefix + sql.SQL(
         "SELECT block_id, document_id, pattern_id, vector <-> %s::vector AS distance "
-        "FROM {} ORDER BY vector <-> %s::vector LIMIT %s"
-    ).format(sql.Identifier(route.table_name))
+        "FROM {} AS partition_table ORDER BY vector <-> %s::vector LIMIT %s"
+    ).format(_route_source(route))
     cur.execute(statement, [query_vector, query_vector, max(1, int(candidate_limit))])
     allowed_patterns = set(int(pattern_id) for pattern_id in route.pattern_ids)
     filtered: list[tuple] = []
@@ -711,8 +756,8 @@ def _execute_ann_route_docid_client_filter(
     prefix = _settings_prefix(settings) if settings else sql.SQL("")
     statement = prefix + sql.SQL(
         "SELECT block_id, document_id, vector <-> %s::vector AS distance "
-        "FROM {} ORDER BY vector <-> %s::vector LIMIT %s"
-    ).format(sql.Identifier(route.table_name))
+        "FROM {} AS partition_table ORDER BY vector <-> %s::vector LIMIT %s"
+    ).format(_route_source(route))
     cur.execute(statement, [query_vector, query_vector, max(1, int(candidate_limit))])
     allowed_docs = set(int(document_id) for document_id in route.doc_ids)
     filtered: list[tuple] = []
@@ -726,19 +771,21 @@ def _execute_ann_route_docid_client_filter(
 
 
 def _route_candidate_select(route: Route, *, use_sql_filter: bool) -> sql.Composed:
+    use_sql_filter=_requires_outer_pattern_filter(route,use_sql_filter)
     if use_sql_filter:
         return sql.SQL(
             "SELECT block_id, document_id, vector <-> %s::vector AS distance "
-            "FROM {} WHERE pattern_id = ANY(%s) "
+            "FROM {} AS partition_table WHERE pattern_id = ANY(%s) "
             "ORDER BY vector <-> %s::vector LIMIT %s"
-        ).format(sql.Identifier(route.table_name))
+        ).format(_route_source(route))
     return sql.SQL(
         "SELECT block_id, document_id, vector <-> %s::vector AS distance "
-        "FROM {} ORDER BY vector <-> %s::vector LIMIT %s"
-    ).format(sql.Identifier(route.table_name))
+        "FROM {} AS partition_table ORDER BY vector <-> %s::vector LIMIT %s"
+    ).format(_route_source(route))
 
 
 def _route_candidate_params(route: Route, query: Query, *, use_sql_filter: bool) -> list[object]:
+    use_sql_filter=_requires_outer_pattern_filter(route,use_sql_filter)
     if use_sql_filter:
         return [query.vector, list(route.pattern_ids), query.vector, int(query.topk)]
     return [query.vector, query.vector, int(query.topk)]
@@ -752,6 +799,11 @@ def _route_candidate_limit(
     overfetch: int = 1,
     ef_search: int | None = None,
 ) -> int:
+    from controller.kmeans import permission_updates
+    if permission_updates.uses_inherited_source(route.table_name):
+        # The source applies document-level visibility before LIMIT. Impurity
+        # overfetch here would request already-authorized extra rows a second time.
+        use_sql_filter=False
     base_limit = max(1, int(query.topk))
     factor = max(1, int(overfetch))
     limit = base_limit
@@ -772,6 +824,7 @@ def _route_candidate_params_with_limit(
     use_sql_filter: bool,
     overfetch: int,
 ) -> list[object]:
+    use_sql_filter=_requires_outer_pattern_filter(route,use_sql_filter)
     limit = _route_candidate_limit(route, query, use_sql_filter=use_sql_filter, overfetch=overfetch)
     if use_sql_filter:
         return [query.vector, list(route.pattern_ids), query.vector, limit]
@@ -792,7 +845,7 @@ def _route_candidate_select_with_access_cte(route: Route, *, use_sql_filter: boo
         "partition_table.vector <-> %s::vector AS distance "
         "FROM {} AS partition_table "
         "WHERE "
-    ).format(sql.Identifier(route.table_name)) + predicate + sql.SQL(
+    ).format(_route_source(route)) + predicate + sql.SQL(
         " ORDER BY partition_table.vector <-> %s::vector LIMIT %s"
     )
 
@@ -818,7 +871,7 @@ def _route_candidate_select_with_user_access(route: Route, *, use_sql_filter: bo
         "partition_table.vector <-> %s::vector AS distance "
         "FROM {} AS partition_table "
         "WHERE "
-    ).format(sql.Identifier(route.table_name)) + predicate + sql.SQL(
+    ).format(_route_source(route)) + predicate + sql.SQL(
         " ORDER BY partition_table.vector <-> %s::vector LIMIT %s"
     )
 
@@ -901,6 +954,7 @@ def install_ours_db_function(cur) -> None:
             route_table text;
             route_patterns integer[];
             route_use_filter boolean;
+            route_source text;
             candidate_table text := 'direct_pg_qps_candidates_' || current_user;
         BEGIN
             PERFORM set_config('hnsw.ef_search', GREATEST(1, p_ef_search)::text, true);
@@ -923,23 +977,33 @@ def install_ours_db_function(cur) -> None:
                 INTO route_patterns
                 FROM jsonb_array_elements_text(COALESCE(route_item->'pattern_ids', '[]'::jsonb)) AS pattern_value(value);
 
+                route_source := format('%I', route_table);
+                IF COALESCE(route_item->>'tombstone_table', '') <> '' THEN
+                    route_source := format(
+                        '(SELECT live_row.* FROM %I live_row '
+                        'WHERE live_row.pattern_id = ANY(%L::bigint[]) AND NOT EXISTS ('
+                        'SELECT 1 FROM %I dead WHERE dead.partition_id = %L '
+                        'AND dead.block_id = live_row.block_id AND dead.document_id = live_row.document_id))',
+                        route_table, route_patterns, route_item->>'tombstone_table', route_item->>'partition_id');
+                END IF;
+
                 IF route_use_filter THEN
                     EXECUTE format(
                         'INSERT INTO pg_temp.%I '
                         'SELECT block_id, document_id, vector <-> $1 AS distance '
-                        'FROM %I WHERE pattern_id = ANY($2) '
+                        'FROM %s AS partition_table WHERE pattern_id = ANY($2) '
                         'ORDER BY vector <-> $1 LIMIT $3',
                         candidate_table,
-                        route_table
+                        route_source
                     )
                     USING p_query, route_patterns, p_topk;
                 ELSE
                     EXECUTE format(
                         'INSERT INTO pg_temp.%I '
                         'SELECT block_id, document_id, vector <-> $1 AS distance '
-                        'FROM %I ORDER BY vector <-> $1 LIMIT $2',
+                        'FROM %s AS partition_table ORDER BY vector <-> $1 LIMIT $2',
                         candidate_table,
-                        route_table
+                        route_source
                     )
                     USING p_query, p_topk;
                 END IF;
@@ -971,6 +1035,8 @@ def _ours_routes_json(routes: list[Route], *, use_rls: bool) -> str:
                 "table_name": route.table_name,
                 "pattern_ids": list(route.pattern_ids),
                 "use_sql_filter": (not route.pure) and not use_rls,
+                "partition_id": route.partition_id,
+                "tombstone_table": route.tombstone_table,
             }
             for route in routes
         ]
@@ -1204,7 +1270,45 @@ def execute_partition_query(
         return _execute_as_user(cur, query.user_id, run)
     return run()
 
-def execute_ours_hnsw_query(
+def execute_ours_hnsw_query(cur,query,routes,**kwargs):
+    from controller.kmeans import online
+    from psycopg2.extensions import TRANSACTION_STATUS_IDLE
+    def execute(pinned):
+        selected=routes
+        if pinned is not None:
+            selected={query.user_id:tuple(Route(r.table_name,r.pattern_ids,
+                pure=r.partition_vector_count>0 and r.accessible_vector_count>=r.partition_vector_count,
+                partition_vectors=r.partition_vector_count,accessible_vectors=r.accessible_vector_count,
+                cluster_id=r.cluster_id,partition_id=r.partition_id,
+                tombstone_table='kmeans_update_tombstones') for r in pinned['routes'].get(query.user_id,()))}
+        result=_execute_ours_hnsw_query_impl(cur,query,selected,**kwargs)
+        if pinned is not None and not result[0]:
+            # Empty/constant-false routes might let the optimizer skip InitPlans.
+            cur.execute(sql.SQL('SELECT {}').format(online.sql_guard()))
+            cur.fetchone()
+        return result
+    fast=(online.enabled() and online.request() is None and cur.connection.autocommit
+        and cur.connection.get_transaction_status()==TRANSACTION_STATUS_IDLE
+        and kwargs.get('sql_batching') and kwargs.get('auth_filter')=='native'
+        and kwargs.get('native_filter_location','client')=='sql'
+        and not kwargs.get('ours_db_function') and kwargs.get('route_executor') is None)
+    if fast:
+        for attempt in range(2):
+            try:
+                with online.statement_snapshot(cur,query.user_id) as pinned:
+                    return execute(pinned)
+            except Exception as exc:
+                if getattr(exc,'pgcode',None)!='40001' or not str(exc).startswith('SQUID_STALE_LAYOUT'):
+                    raise
+                cur.connection.rollback()
+                online.record_refresh('stale_statement',exc)
+                if attempt==0:online.refresh_statement(cur,query.user_id)
+        online.record_refresh('strict_snapshot_fallback')
+    with online.snapshot(cur,query.user_id) as pinned:
+        return execute(pinned)
+
+
+def _execute_ours_hnsw_query_impl(
     cur,
     query: Query,
     routes: dict[int, tuple[Route, ...]],
@@ -1483,6 +1587,10 @@ def _squidhnsw_settings(
     effective_max_ef = min(max(1, int(max_ef)), route_cap)
     bound = float(global_bound) if math.isfinite(float(global_bound)) else -1.0
     allowed = "" if route.pure else ",".join(str(pattern_id) for pattern_id in route.pattern_ids)
+    from controller.kmeans import permission_updates
+    if permission_updates.uses_inherited_source(route.table_name):
+        base,origins,_,_=permission_updates.selector(route.pattern_ids)
+        allowed=",".join(str(i) for i in sorted(set(base)|set(origins)))
     return (
         ("enable_seqscan", "off"),
         ("enable_bitmapscan", "off"),
@@ -1978,6 +2086,8 @@ def _install_partition_rls_policies(cur, table_names: set[str]) -> None:
         return
     cur.execute("GRANT SELECT ON PermissionAssignment TO PUBLIC")
     cur.execute("GRANT SELECT ON UserRoles TO PUBLIC")
+    if table_exists(cur, "kmeans_update_tombstones"):
+        cur.execute("GRANT SELECT ON kmeans_update_tombstones TO PUBLIC")
     for table_name in sorted(table_names):
         table_ident = sql.Identifier(table_name)
         cur.execute(sql.SQL("GRANT SELECT ON {} TO PUBLIC").format(table_ident))
@@ -2082,7 +2192,8 @@ def validate_method_prerequisites(
                         f"{_preview(missing_indexes)}. Rebuild ROLE indexes before direct QPS."
                     )
             elif name == "honeybee":
-                _ensure_query_roles_available(cur, requested_users, "HONEYBEE")
+                if auth_filter == "rls":
+                    _ensure_query_roles_available(cur, requested_users, "HONEYBEE")
                 missing_indexes = _tables_without_index_am(cur, table_names, "hnsw")
                 if missing_indexes:
                     raise RuntimeError(
